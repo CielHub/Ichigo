@@ -215,9 +215,7 @@ local Pabrik = {
     BreakSec = 60,       -- lama 1 sesi break sebelum cek pohon lagi
     Drop = true,
     Keep = 50,           -- seed yang disisakan untuk ditanam lagi
-    DropAt = 190,        -- drop kalau seed sudah sebanyak ini (v5.9.6: samakan dengan CAP 190;
-                         -- dulu 200 = pas batas maksimal inventori, bikin sesi break berhenti-jalan
-                         -- berulang di 190-199 sebelum drop sempat jalan)
+    DropAt = 200,        -- drop kalau seed sudah sebanyak ini
     DropWorld = "",      -- "" = world ini | "WORLD" | "WORLD:ID"
     DropX = -1, DropY = -1,
     Harvested = 0,
@@ -261,7 +259,7 @@ local Farmer = {
     UseBlock = false,   -- taruh block kalau tidak ada jalan
     ScaffoldId = nil,
     HarvestMs = 250,    -- jeda setelah tiap panen
-    PlantMs = 180,      -- jeda setelah tiap tanam (v5.9.5: dipercepat dari 250)
+    PlantMs = 250,      -- jeda setelah tiap tanam
     SeedId = nil,
     Skip = {},
     Harvested = 0,
@@ -1328,11 +1326,7 @@ function Anim.isArmFn(fn)
         elseif k == "heldReach" then b = true
         elseif k == "punchReach" then c = true end
     end
-    -- Jangan wajibkan ketiganya: nama konstanta game bisa berubah antar versi (dulu ketiganya
-    -- wajib -> fungsi tangan tidak pernah ketemu, "Animation: NO" terus). Dua ciri kuat
-    -- sudah cukup; Anim.bind tetap memvalidasi upvalue aksinya, jadi fungsi yang salah
-    -- pilih tidak akan terikat.
-    return (a and (b or c)) or (b and c)
+    return a and b and c
 end
 
 -- Cari nomor upvalue "aksi terakhir" (tabel {t, x, y, facing} atau nil) di fungsi tangan.
@@ -1341,37 +1335,19 @@ function Anim.bind(fn)
     local gu = (debug and debug.getupvalue) or getupvalue
     local su = (debug and debug.setupvalue) or setupvalue
     if not (gu and su) then return false end
-    local vals, last, read = {}, 0, 0
-    for i = 1, 32 do
+    local vals, last = {}, 0
+    for i = 1, 16 do
         local ok, v = pcall(gu, fn, i)
         if not ok then break end
-        read = i
         vals[i] = v
         if v ~= nil then last = i end
     end
-    -- v5.9.5: utamakan slot yang isinya tabel aksi {t, ..., facing} dan cek SEMUA slot.
-    -- Cara lama berhenti di slot terakhir-1: kalau upvalue aksi adalah upvalue terakhir
-    -- (misal pemain baru saja memukul manual sebelum script disambungkan), bind selalu
-    -- gagal dan animasi tangan tidak pernah muncul.
-    for i = 1, read do
-        local v = vals[i]
-        if type(v) == "table" and rawget(v, "t") ~= nil and rawget(v, "facing") ~= nil then
-            Anim.fn, Anim.idx, Anim.set = fn, i, su
-            return true
-        end
-    end
-    -- cadangan: slot kosong yang pasti upvalue beneran (ada upvalue berisi sesudahnya)
     for i = 1, last - 1 do
-        if vals[i] == nil then
+        local v = vals[i]
+        if v == nil or (type(v) == "table" and rawget(v, "t") ~= nil and rawget(v, "facing") ~= nil) then
             Anim.fn, Anim.idx, Anim.set = fn, i, su
             return true
         end
-    end
-    -- cadangan terakhir: slot kosong paling akhir, kalau jumlah upvalue terbaca pasti
-    -- (scan berhenti karena error, bukan karena batas 32)
-    if read < 32 and read > last and vals[read] == nil then
-        Anim.fn, Anim.idx, Anim.set = fn, read, su
-        return true
     end
     return false
 end
@@ -1411,7 +1387,6 @@ local function findRefs()
     if not getgc then
         return false, "Executor tidak punya getgc()"
     end
-    local fnChecked = 0
     for _, v in ipairs(getgc(true)) do
         local tv = type(v)
         if tv == "table" then
@@ -1465,26 +1440,15 @@ local function findRefs()
                 end)
                 if ok and isP then table.insert(Refs.Particles, v) end
             end
-        elseif tv == "function" and (not Refs.SetTile or not Refs.Punch or not Anim.fn) and isGameFn(v) then
-            fnChecked += 1
-            -- v5.9.5: fungsi tangan (animasi) ikut dicari di scan penuh ini. Dulu findRefs
-            -- tidak pernah mengikatnya, jadi animasi cuma bergantung pada Anim.findFast.
-            if not Anim.fn and Anim.isArmFn(v) then
-                Refs.Arm = v
-                Anim.bind(v)
-            end
+        elseif tv == "function" and (not Refs.SetTile or not Refs.Punch) and isGameFn(v) then
             if not Refs.SetTile and isSetTileFn(v) then
                 Refs.SetTile = v
             elseif not Refs.Punch and isPunchFn(v) then
                 Refs.Punch = v
             end
         end
-        -- Berhenti awal hanya kalau fungsi tangan juga sudah ketemu (atau sudah 6000 fungsi
-        -- game dicek). Dulu loop berhenti begitu semua referensi TABEL ketemu — urutan
-        -- getgc acak, jadi fungsi tangan sering belum sempat keperiksa ("Animation: NO").
         if Refs.World and Refs.Inv and Refs.SetTile and Refs.State and Refs.Punch
-            and Refs.Menu and Refs.Gems and Refs.Hud and Refs.Others
-            and (Anim.fn or fnChecked > 6000) then break end
+            and Refs.Menu and Refs.Gems and Refs.Hud and Refs.Others then break end
     end
     return Refs.World ~= nil
 end
@@ -1897,16 +1861,6 @@ local getUpvalues -- (didefinisikan di bawah)
 -- cukup periksa upvalue fungsi-fungsi itu (jauh lebih ringan dari scan getgc).
 function Anim.findFast()
     if not getconnections or Anim.fn then return Anim.fn ~= nil end
-    -- v5.9.5: telusuri fungsi secara BFS (seperti Anim.quickRefs), bukan cuma 1 tingkat
-    -- upvalue dari fungsi RenderStepped. Dulu fungsi tangan yang duduk lebih dalam tidak
-    -- pernah ketemu -> Anim.fn kosong -> animasi break/place tidak muncul sama sekali.
-    local queue, seen = {}, {}
-    local function push(fn)
-        if type(fn) == "function" and not seen[fn] then
-            seen[fn] = true
-            queue[#queue + 1] = fn
-        end
-    end
     for _, name in ipairs({ "RenderStepped", "Heartbeat", "PreRender", "Stepped" }) do
         local okS, sig = pcall(function() return RunService[name] end)
         if okS and sig then
@@ -1914,38 +1868,19 @@ function Anim.findFast()
             if ok and type(conns) == "table" then
                 for _, c in ipairs(conns) do
                     local okf, fn = pcall(function() return c.Function end)
-                    if okf then push(fn) end
+                    if okf and type(fn) == "function" then
+                        for _, u in pairs(getUpvalues(fn)) do
+                            if type(u) == "function" and Anim.isArmFn(u) then
+                                Refs.Arm = u
+                                return Anim.bind(u)
+                            end
+                        end
+                    end
                 end
             end
         end
     end
-    -- Titik awal tambahan: fungsi tangan menggambar karakter — dia hidup di kelompok kode
-    -- input/gambar yang sama dengan fungsi pukul & pasang tile, dan di field fungsi World.
-    -- Dari koneksi RunService saja kadang tidak terjangkau.
-    push(Refs.Punch)
-    push(Refs.SetTile)
-    for _, holder in ipairs({ Refs.World, Refs.Menu, Refs.Hud }) do
-        if type(holder) == "table" then
-            for _, v in pairs(holder) do
-                if type(v) == "function" then push(v) end
-            end
-        end
-    end
-    local i, n = 1, 0
-    while i <= #queue and n < 1500 do
-        local fn = queue[i]
-        i += 1
-        n += 1
-        if Anim.isArmFn(fn) then
-            Refs.Arm = fn
-            if Anim.bind(fn) then return true end
-        end
-        for _, u in pairs(getUpvalues(fn)) do
-            if type(u) == "function" then push(u) end
-        end
-        if Anim.fn then return true end
-    end
-    return Anim.fn ~= nil
+    return false
 end
 
 -- Cari data world & isi tas cepat: telusuri upvalue fungsi game yang terhubung ke RunService
@@ -4443,83 +4378,6 @@ end
 ---------------------------------------------------------------------
 -- Pohon siap kalau: waktu server >= waktu tanam + lama tumbuh (sama dengan game).
 -- Seed ditanam di tile kosong yang di bawahnya ada block.
--- Cari data pohon dengan memindai SEMUA tabel di memori (getgc), divalidasi ke world yang
--- sedang dimuat: entri-entri tabel harus menunjuk tile yang sekarang berisi pohon (item
--- seed) dan semua entri punya bentuk yang sama. Cara ini TIDAK bergantung pada struktur
--- fungsi game (yang berubah antar versi) — cara struktur & upvalue bisa gagal total
--- walau world-nya penuh pohon (kasus "Trees: NO" padahal pohon di mana-mana).
-function Auto.findTreesGc()
-    local w = Refs.World
-    if not w or not getgc then return false end
-    local W, H = w.w, w.h
-    if type(W) ~= "number" or type(H) ~= "number" then return false end
-    local function seedAt(x, y)
-        local row = w.fg[y]
-        local id = row and row[x]
-        local it = id and ItemDB[id]
-        return it ~= nil and it.kind == "seed"
-    end
-    -- Field waktu tanam dari sebuah entri: "p" / nama field angka lainnya / "#" (entri angka)
-    local function pKey(e)
-        if type(e) == "number" then return "#" end
-        if type(e) ~= "table" then return nil end
-        if type(rawget(e, "p")) == "number" then return "p" end
-        for fk, fv in pairs(e) do
-            if type(fv) == "number" then return fk end
-        end
-        return nil
-    end
-    -- Nilai sebuah kandidat: contoh s.d. 16 entri; semua harus berbentuk sama (field waktu
-    -- yang sama) dan sebagian besar menunjuk pohon hidup (sisanya entri basi pohon yang
-    -- sudah dipanen — memang begitu isi tabel pohon game).
-    local function judge(t, mode)
-        local sampled, shaped, onSeed, pk = 0, 0, 0, nil
-        for k, v in pairs(t) do
-            local x, y
-            if mode == "idx" then
-                if type(k) ~= "number" or k < 0 or k >= W * H then continue end
-                x, y = k % W, k // W
-            else
-                if type(k) ~= "string" then continue end
-                local a, b = string.match(k, "^(%d+),(%d+)$")
-                if not a then continue end
-                x, y = tonumber(a), tonumber(b)
-            end
-            sampled += 1
-            local ek = pKey(v)
-            if not pk then pk = ek end
-            if ek and ek == pk then shaped += 1 end
-            if seedAt(x, y) then onSeed += 1 end
-            if sampled >= 16 then break end
-        end
-        if sampled < 3 or shaped < sampled then return nil end
-        local misses = (sampled >= 8) and (sampled // 4) or 1
-        if onSeed < sampled - misses or onSeed < 2 then return nil end
-        return pk or "p"
-    end
-    for _, t in ipairs(getgc(true)) do
-        if type(t) == "table" and t ~= w and getmetatable(t) == nil and rawget(t, "fg") == nil then
-            local k0, v0 = next(t)
-            if pKey(v0) then
-                if type(k0) == "number" and k0 >= 0 and k0 < W * H then
-                    local pk = judge(t, "idx")
-                    if pk then
-                        Refs.Trees, Refs.TreeMode, Refs.TreeP = t, "idx", pk
-                        return true
-                    end
-                elseif type(k0) == "string" and string.match(k0, "^%d+,%d+$") then
-                    local pk = judge(t, "xy")
-                    if pk then
-                        Refs.Trees, Refs.TreeMode, Refs.TreeP = t, "xy", pk
-                        return true
-                    end
-                end
-            end
-        end
-    end
-    return false
-end
-
 local function findTreeRefs()
     Refs.Trees, Refs.TreeMode, Refs.TreeP = nil, nil, nil
     -- 1) cara utama (game v1159+): ikuti fungsi World.tileChanged -> fungsi simpan pohon.
@@ -4549,10 +4407,7 @@ local function findTreeRefs()
             end
         end
     end
-    -- 3) pindai memori (getgc) + validasi ke pohon yang benar-benar terlihat di world ini
-    local okG, foundG = pcall(Auto.findTreesGc)
-    if okG and foundG then return true end
-    -- 4) cadangan: telusuri upvalue lebih dalam (butuh world yang sudah ada pohonnya)
+    -- 3) cadangan: telusuri upvalue lebih dalam (butuh world yang sudah ada pohonnya)
     if Auto.findTreesDeep then pcall(Auto.findTreesDeep) end
     return Refs.Trees ~= nil
 end
@@ -4885,12 +4740,8 @@ local function farmerWorkInReach(s)
                                 skipTile(FC.skip, idx, 120)
                             end
                         end
-                    elseif doPlant and id == 0 and fcPlantOk(idx)
+                    elseif doPlant and id == 0 and fcPlantOk(idx) and (not FC.row or FC.row.y == ty)
                         and plantSpotOk(tx, ty, FC.seed) then
-                        -- v5.9.5: tanam SEMUA tile kosong yang terjangkau, termasuk baris
-                        -- atas & bawah karakter. Dulu dibatasi 1 baris (FC.row.y) saja,
-                        -- jadi tile kosong di baris lain yang sebenarnya terjangkau
-                        -- selalu dilewati dan harus ditunggu giliran barisnya.
                         plant[#plant + 1] = { x = tx, y = ty, idx = idx }
                     end
                 end
@@ -5024,24 +4875,17 @@ local function farmerScan(px, py, maxN, filter)
         if ka ~= kb then return ka < kb end
         return a < b
     end)
-    -- v5.9.5: kumpulkan sampai maxN tempat tanam sekaligus (baris terurut seperti biasa,
-    -- dari kiri ke kanan), jangan cuma 1 tile. Dulu tiap 1 tile = 1x scan seluruh world +
-    -- 1x perjalanan, itu yang bikin place seed terasa lama.
-    local picked = {}
     for _, y in ipairs(order) do
         local list = rows[y]
         table.sort(list, function(a, b) return a.x < b.x end) -- dari kiri ke kanan
         for _, t in ipairs(list) do
             if plantSpotOk(t.x, t.y, FC.seed) then
-                if FC.row and #picked == 0 then FC.row.y = y end
-                picked[#picked + 1] = t
-                if #picked >= maxN then return picked, nextReady end
-            else
-                skipTile(FC.skip, t.idx, 120)
+                if FC.row then FC.row.y = y end
+                return { t }, nextReady
             end
+            skipTile(FC.skip, t.idx, 120)
         end
     end
-    if #picked > 0 then return picked, nextReady end
     if FC.row then FC.row.y = nil end
     return best, nextReady
 end
@@ -8376,7 +8220,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9 | Tester",
+    Author = "v5.9.4 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11148,20 +10992,6 @@ end)() end
 ---------------------------------------------------------------------
 -- AUTO RECONNECT
 ---------------------------------------------------------------------
--- v5.9.5: masuk world diutamakan LEWAT LAYAR MENU — ketik nama world di kolom
--- "World Name:" lalu tekan Enter (handler menu game jalan penuh, layar menu tertutup).
--- Jalur fungsi internal game dulu bikin bug: data world termuat & status "Rejoined",
--- tapi tampilan tetap di lobby/menu.
--- v5.9.7: status itu dinamai STATUS HANTU (server/pemain lain melihat kita di world,
--- layar sendiri di menu). Perbaikannya: keberhasilan masuk wajib bukti nyata (state
--- karakter aktif, bukan nama world saja); enterViaGui tidak lagi menumpuk Enter/klik
--- saat loading (itu bisa membatalkan transisi); status hantu dipulihkan dengan
--- keluar -> masuk lagi lewat menu; dan kasus terlempar dipulihkan otomatis oleh
--- pengawas walau toggle "selalu kembali" mati (dulu diam di lobby sampai tombol
--- "Rejoin world now" ditekan manual).
--- v5.9.9: cara masuk utama diganti jadi KLIK entri world terakhir di daftar menu
--- ("Recently Visited Worlds:" / "My Worlds:") — beneran ditekan di tengah tombolnya
--- pakai VirtualInputManager (permintaan user), ketik nama + Enter jadi cadangan.
 -- Cara kerja:
 --   Terlempar dari world (event WorldClosed dari server):
 --     catat aktivitas -> tunggu -> masuk world yang sama lagi -> lanjut aktivitas.
@@ -11181,8 +11011,6 @@ local Rejoin = {
     LastWorld = "",     -- world terakhir yang dimasuki
     Last = nil,         -- catatan aktivitas terakhir
     LastAt = 0,
-    KickedAt = 0,       -- kapan terakhir terlempar dari world (pemulihan otomatis jalan
-                        -- walau toggle "selalu kembali" mati — beda dengan keluar sendiri)
     Busy = false,
     Count = 0,
     Status = "-",
@@ -11211,12 +11039,6 @@ do (function()
         return x ~= nil and x == pg
     end
 
-    -- Teks yang HANYA ada di layar pilih world (menu utama game). Dipakai berlapis supaya
-    -- deteksi "sedang di menu" tidak bergantung pada satu label saja.
-    local MENU_TEXTS = {
-        ["enter world"] = true, ["active worlds:"] = true, ["my worlds:"] = true,
-        ["recently visited worlds:"] = true,
-    }
     local menuRef, menuScanAt = nil, 0
     local function findEnterLabel()
         if menuRef and menuRef.Parent then return menuRef end
@@ -11225,64 +11047,14 @@ do (function()
         menuScanAt = os.clock()
         local pg = pgui()
         if not pg then return nil end
-        local function scan(root, viewport)
-            for _, d in ipairs(root:GetDescendants()) do
-                if (d:IsA("TextLabel") or d:IsA("TextButton"))
-                    and not (viewport and d:IsDescendantOf(viewport)) then
-                    local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
-                    if MENU_TEXTS[t] then return d end
-                end
-            end
-            return nil
-        end
-        local gg
         for _, root in ipairs(pg:GetChildren()) do
-            if root.Name == "GameGui" then
-                gg = root
-            else
-                local d = scan(root, nil)
-                if d then
-                    menuRef = d
-                    return d
-                end
-            end
-        end
-        -- Menu bisa saja tinggal di dalam GameGui (di luar viewport "World" tempat tile
-        -- digambar). Root ini tidak boleh dilewati: kalau label tidak ketemu, deteksi lobby
-        -- gagal dan script mengira sudah masuk world padahal layar masih di menu.
-        if gg then
-            local d = scan(gg, gg:FindFirstChild("World"))
-            if d then
-                menuRef = d
-                return d
-            end
-        end
-        return nil
-    end
-
-    -- Kolom isian nama world di layar menu: TextBox yang sekontainer dengan label "World Name:".
-    local boxRef, boxScanAt = nil, 0
-    local function findWorldBox()
-        if boxRef and boxRef.Parent then return boxRef end
-        boxRef = nil
-        if os.clock() - boxScanAt < 3 then return nil end
-        boxScanAt = os.clock()
-        local pg = pgui()
-        if not pg then return nil end
-        for _, root in ipairs(pg:GetChildren()) do
-            for _, d in ipairs(root:GetDescendants()) do
-                if d:IsA("TextLabel") or d:IsA("TextButton") then
-                    local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
-                    if t == "world name:" or t == "world name" then
-                        local anc = d.Parent
-                        while anc and anc ~= pg do
-                            for _, e in ipairs(anc:GetDescendants()) do
-                                if e:IsA("TextBox") and guiVisible(e) then
-                                    boxRef = e
-                                    return e
-                                end
-                            end
-                            anc = anc.Parent
+            if root.Name ~= "GameGui" then
+                for _, d in ipairs(root:GetDescendants()) do
+                    if d:IsA("TextLabel") or d:IsA("TextButton") then
+                        local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
+                        if t == "enter world" then
+                            menuRef = d
+                            return d
                         end
                     end
                 end
@@ -11291,72 +11063,19 @@ do (function()
         return nil
     end
 
-    -- Tombol entri sebuah world di daftar menu game ("Recently Visited Worlds:" /
-    -- "My Worlds:"): tombol yang teksnya persis nama world itu. Dicari dari kontainer
-    -- label daftarnya (naik beberapa tingkat) supaya tidak salah ambil tombol milik UI
-    -- lain yang kebetulan berteks sama.
-    local function findWorldEntry(name)
-        local pg = pgui()
-        if not pg then return nil end
-        local function btnText(b)
-            local t = ""
-            pcall(function() t = b.Text or "" end)
-            t = (tostring(t):gsub("^%s+", ""):gsub("%s+$", "")):upper()
-            if t ~= "" then return t end
-            for _, c in ipairs(b:GetDescendants()) do
-                if c:IsA("TextLabel") or c:IsA("TextButton") then
-                    local ct = (c.Text:gsub("^%s+", ""):gsub("%s+$", "")):upper()
-                    if ct ~= "" then return ct end
-                end
-            end
-            return ""
-        end
-        local recent, mine = nil, nil
-        for _, root in ipairs(pg:GetChildren()) do
-            for _, d in ipairs(root:GetDescendants()) do
-                if d:IsA("TextLabel") or d:IsA("TextButton") then
-                    local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
-                    if t == "recently visited worlds:" and not recent then recent = d
-                    elseif t == "my worlds:" and not mine then mine = d end
-                end
-            end
-        end
-        local labs = {}
-        if recent then labs[#labs + 1] = recent end
-        if mine then labs[#labs + 1] = mine end
-        for _, lab in ipairs(labs) do
-            local anc, depth = lab.Parent, 0
-            while anc and anc ~= pg and depth < 6 do
-                for _, d in ipairs(anc:GetDescendants()) do
-                    if d:IsA("GuiButton") and d.AbsoluteSize.X > 0 and guiVisible(d) and btnText(d) == name then
-                        return d
-                    end
-                end
-                anc = anc.Parent
-                depth += 1
-            end
-        end
-        return nil
-    end
-
     function Rejoin.lobbyUiShown()
         local d = findEnterLabel()
-        if d then
-            local okV, v = pcall(guiVisible, d)
-            if okV and v then
-                local sz, pos = d.AbsoluteSize, d.AbsolutePosition
-                if sz.X > 0 and sz.Y > 0 then
-                    local cam = game:GetService("Workspace").CurrentCamera
-                    local vp = cam and cam.ViewportSize
-                    if not (vp and (pos.X + sz.X <= 0 or pos.Y + sz.Y <= 0 or pos.X >= vp.X or pos.Y >= vp.Y)) then
-                        return true
-                    end
-                end
-            end
+        if not d then return false end
+        local okV, v = pcall(guiVisible, d)
+        if not (okV and v) then return false end
+        local sz, pos = d.AbsoluteSize, d.AbsolutePosition
+        if sz.X <= 0 or sz.Y <= 0 then return false end
+        local cam = game:GetService("Workspace").CurrentCamera
+        local vp = cam and cam.ViewportSize
+        if vp and (pos.X + sz.X <= 0 or pos.Y + sz.Y <= 0 or pos.X >= vp.X or pos.Y >= vp.Y) then
+            return false
         end
-        -- sinyal cadangan: kolom "World Name:" di menu sedang tampil
-        if findWorldBox() then return true end
-        return false
+        return true
     end
 
     function Rejoin.inLobby()
@@ -11367,140 +11086,49 @@ do (function()
         return (not (okV and view)) and (not (okP and ps))
     end
 
-    -- Bukti NYATA karakter hidup di dalam world (state pemain aktif).
-    local function stateAlive()
-        local okP, ps = pcall(playerState)
-        return okP and ps ~= nil
-    end
-
-    -- STATUS HANTU: server/game menganggap kita SUDAH di dalam world (nama world terisi,
-    -- pemain lain melihat karakter kita berdiri di world), tapi layar kita masih di menu
-    -- dan karakter tidak aktif — fitur apa pun tidak bisa jalan. Nama world saja TIDAK
-    -- cukup sebagai bukti masuk; status ini harus dipulihkan, bukan dianggap berhasil.
-    local function ghosted()
-        if Guard.worldName() == "" then return false end
-        if Rejoin.lobbyUiShown() then return true end
-        return not stateAlive()
-    end
-    Rejoin.ghosted = ghosted
-
-    -- Masuk world LEWAT LAYAR MENU. Cara utama (v5.9.9, permintaan user): KLIK entri
-    -- world terakhir di daftar menu ("Recently Visited Worlds:" / "My Worlds:") —
-    -- beneran ditekan di tengah tombolnya, persis seperti pemain menekannya sendiri,
-    -- jadi handler bawaan menu game yang menjalankan transisi masuknya.
-    -- Cadangannya: ketik nama world di kolom "World Name:" lalu tekan ENTER (cara utama
-    -- v5.9.5), lalu FocusLost(enter), lalu klik tombol "Enter World".
-    -- Jalur fungsi internal game (Guard.enterWorld) cuma mengganti data world; layar menu
-    -- bisa tetap tampil walau data sudah masuk — itu bug "sudah rejoin tapi masih di lobby".
+    -- Cadangan kalau jalur game tidak jalan: isi kolom nama world di layar menu lalu tekan
+    -- "Enter World" (kolom nama = yang sekontainer dengan tombolnya).
     function Rejoin.enterViaGui(name)
-        name = tostring(name or ""):upper()
-        if name == "" then return false end
+        if not getconnections or name == "" then return false end
+        local label = findEnterLabel()
+        if not label then return false end
+        local btn = label
+        while btn and not btn:IsA("GuiButton") and btn.Parent and not btn.Parent:IsA("PlayerGui") do
+            btn = btn.Parent
+        end
+        if not (btn and btn:IsA("GuiButton")) then
+            btn = nil
+            for _, sib in ipairs(label.Parent and label.Parent:GetChildren() or {}) do
+                if sib:IsA("GuiButton") then btn = sib break end
+            end
+        end
+        if not btn then return false end
+        local pg = pgui()
+        local box
+        local anc = btn.Parent
+        while anc and anc ~= pg and not box do
+            for _, d in ipairs(anc:GetDescendants()) do
+                if d:IsA("TextBox") and guiVisible(d) then box = d break end
+            end
+            anc = anc.Parent
+        end
+        if not box then return false end
+        box.Text = tostring(name):upper()
+        task.wait(0.3)
         local function fire(sig, ...)
-            if not getconnections then return end
             local okC, cs = pcall(getconnections, sig)
             if okC and type(cs) == "table" then
                 for _, c in ipairs(cs) do pcall(function(...) c:Fire(...) end, ...) end
             end
         end
-        -- Tunggu hasil satu percobaan dulu. PENTING (v5.9.7): jangan menumpuk Enter / klik
-        -- berulang selagi game memuat world — menu masih tampil beberapa detik itu normal,
-        -- dan handler menu yang kepicu lagi di tengah loading bisa membatalkan transisi:
-        -- server menerima kita masuk, tapi layar berhenti di menu (status hantu).
-        local function waitProgress(sec)
-            local t0 = os.clock()
-            while alive() and os.clock() - t0 < sec do
-                if not Rejoin.inLobby() then return true end
-                task.wait(0.4)
-            end
-            return not Rejoin.inLobby()
+        for _, sig in ipairs({ btn.MouseButton1Down, btn.MouseButton1Up, btn.MouseButton1Click, btn.Activated }) do
+            fire(sig)
         end
-        -- 1) klik entri world di daftar menu — beneran ditekan (VirtualInputManager di
-        --    tengah tombolnya), bukan cuma memicu sinyalnya.
-        local entry = findWorldEntry(name)
-        if entry then
-            local vim
-            pcall(function() vim = game:GetService("VirtualInputManager") end)
-            if vim then
-                local cx, cy = 0, 0
-                pcall(function()
-                    cx = entry.AbsolutePosition.X + entry.AbsoluteSize.X / 2
-                    cy = entry.AbsolutePosition.Y + entry.AbsoluteSize.Y / 2
-                end)
-                if cx > 0 and cy > 0 then
-                    pcall(function()
-                        vim:SendMouseButtonEvent(cx, cy, 0, true, game, 0)
-                        task.wait(0.08)
-                        vim:SendMouseButtonEvent(cx, cy, 0, false, game, 0)
-                    end)
-                end
-            end
-            if waitProgress(5) then return true end
-            -- cadangan klik: picu sinyal tombolnya langsung (berguna kalau entri ada di
-            -- daftar gulir yang posisinya di luar layar sehingga klik koordinat meleset)
-            for _, sig in ipairs({ entry.MouseButton1Down, entry.MouseButton1Up, entry.MouseButton1Click, entry.Activated }) do
-                fire(sig)
-            end
-            if waitProgress(4) then return true end
+        task.wait(2)
+        if Rejoin.inLobby() then
+            -- belum pindah: coba seperti menekan Enter di kolom nama
+            fire(box.FocusLost, true)
         end
-        local box = findWorldBox()
-        if not box then
-            -- cadangan lama: kolom nama = TextBox sekontainer dengan tombol "Enter World"
-            local label = findEnterLabel()
-            if not label then return false end
-            local btn = label
-            while btn and not btn:IsA("GuiButton") and btn.Parent and not btn.Parent:IsA("PlayerGui") do
-                btn = btn.Parent
-            end
-            if not (btn and btn:IsA("GuiButton")) then
-                btn = nil
-                for _, sib in ipairs(label.Parent and label.Parent:GetChildren() or {}) do
-                    if sib:IsA("GuiButton") then btn = sib break end
-                end
-            end
-            if not btn then return false end
-            local pg = pgui()
-            local anc = btn.Parent
-            while anc and anc ~= pg and not box do
-                for _, d in ipairs(anc:GetDescendants()) do
-                    if d:IsA("TextBox") and guiVisible(d) then box = d break end
-                end
-                anc = anc.Parent
-            end
-            if not box then return false end
-        end
-        -- 2) fokus ke kolom, ketik nama world
-        pcall(function() box:CaptureFocus() end)
-        task.wait(0.15)
-        box.Text = name
-        task.wait(0.15)
-        -- 3) tekan Enter beneran selagi kolom fokus, lalu TUNGGU loading-nya
-        local vim
-        pcall(function() vim = game:GetService("VirtualInputManager") end)
-        if vim then
-            pcall(function()
-                vim:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
-                task.wait(0.06)
-                vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
-            end)
-        end
-        if waitProgress(5) then return true end
-        -- 4) cadangan: lepas fokus dengan tanda Enter ditekan, tunggu lagi
-        fire(box.FocusLost, true)
-        if waitProgress(4) then return true end
-        -- 5) cadangan terakhir: klik tombol "Enter World"
-        local label = findEnterLabel()
-        if label then
-            local btn = label
-            while btn and not btn:IsA("GuiButton") and btn.Parent and not btn.Parent:IsA("PlayerGui") do
-                btn = btn.Parent
-            end
-            if btn and btn:IsA("GuiButton") then
-                for _, sig in ipairs({ btn.MouseButton1Down, btn.MouseButton1Up, btn.MouseButton1Click, btn.Activated }) do
-                    fire(sig)
-                end
-            end
-        end
-        waitProgress(3)
         return true
     end
 
@@ -11511,10 +11139,7 @@ do (function()
             local now = os.clock()
             local wn = Guard.worldName and Guard.worldName() or ""
             local lobby = Rejoin.inLobby()
-            if wn ~= "" and not lobby and not Pabrik.Traveling then
-                Rejoin.LastWorld = wn
-                if stateAlive() then Rejoin.KickedAt = 0 end -- sudah aman di dalam world
-            end
+            if wn ~= "" and not lobby and not Pabrik.Traveling then Rejoin.LastWorld = wn end
             if Guard.anyRunning and Guard.anyRunning() and Guard.Mode == "idle" then
                 stoppedSince = nil
                 Rejoin.Last = Guard.snapshot()
@@ -11549,26 +11174,33 @@ do (function()
     end
 
     -- ===== terlempar dari world =====
-    local enterOnce, enterAndResume -- didefinisikan di bawah (dipakai bersama semua jalur masuk)
     local function onWorldClosed(msg)
         if not (Rejoin.On and Rejoin.World) or Rejoin.Busy or Pabrik.Traveling then return end
         if Guard.Mode == "away" or Guard.Mode == "out" then return end -- Penjaga yang keluar
-        Rejoin.KickedAt = os.clock() -- ingat: ini terlempar, bukan keluar sendiri
         local saved = Rejoin.Last
-        local world = (saved and saved.world ~= "" and saved.world) or Rejoin.LastWorld or Guard.worldName()
-        if world == "" then return end
-        -- catatan aktivitas basi / beda world: tetap masuk lagi, tanpa melanjutkan aktivitas
-        if saved and (saved.world ~= world or os.clock() - Rejoin.LastAt > 10) then saved = nil end
+        if not saved or saved.world == "" or os.clock() - Rejoin.LastAt > 10 then return end
         Rejoin.Busy = true
         task.spawn(function()
             Guard.stopAll()
             local text = tostring(msg or ""):gsub("`.", "")
-            Rejoin.Status = "Terlempar dari " .. world .. ". Masuk lagi..."
-            Hook.send("rejoin", "Terlempar dari world " .. world .. (text ~= "" and (" (" .. text .. ")") or ""))
+            Rejoin.Status = "Terlempar dari " .. saved.world .. ". Masuk lagi..."
+            Hook.send("rejoin", "Terlempar dari world " .. saved.world .. (text ~= "" and (" (" .. text .. ")") or ""))
             task.wait(Rejoin.DelaySec + 1.5) -- tunggu animasi pintu selesai
-            if alive() and Rejoin.On then
-                enterAndResume(world, saved, "Masuk lagi")
+            for try = 1, 3 do
+                if not (alive() and Rejoin.On) then break end
+                local ok, err = Guard.enterWorld(saved.world)
+                if ok then
+                    task.wait(1.5)
+                    resume(saved, "Masuk lagi")
+                    Rejoin.Busy = false
+                    return
+                end
+                Rejoin.Status = ("Gagal masuk (%d/3): %s"):format(try, tostring(err))
+                task.wait(10)
             end
+            Rejoin.Status = "Gagal masuk lagi ke " .. saved.world
+            notify("Auto Reconnect", Rejoin.Status, 5)
+            Hook.send("rejoin", Rejoin.Status)
             Rejoin.Busy = false
         end)
     end
@@ -11606,14 +11238,12 @@ do (function()
         return Rejoin.LastWorld or ""
     end
 
-    -- Berhasil = nama world cocok DAN bukan lobby DAN state karakter benar-benar aktif,
-    -- bertahan 1.5 detik. Nama cocok saja tidak cukup (itu status hantu: data termuat,
-    -- server menganggap kita di dalam, tapi layar masih di menu).
+    -- Berhasil = nama world cocok DAN bukan lobby, bertahan 1.5 detik (jangan percaya laporan jalur game)
     local function confirmEntered(world, maxSec)
         local t0 = os.clock()
         local okSince = nil
         while alive() and os.clock() - t0 < (maxSec or 10) do
-            if Guard.worldName() == world and not Rejoin.inLobby() and stateAlive() then
+            if Guard.worldName() == world and not Rejoin.inLobby() then
                 okSince = okSince or os.clock()
                 if os.clock() - okSince >= 1.5 then return true end
             else
@@ -11624,48 +11254,29 @@ do (function()
         return false
     end
 
-    -- Masuk world: kalau layar menu/lobby sedang tampil, masuk LEWAT MENU dulu (ketik nama
-    -- world di kolom "World Name:" lalu Enter — pendekatan v5.9.5). Jalur fungsi internal
-    -- game jadi cadangan. Kalau berakhir STATUS HANTU (server menganggap kita di dalam,
-    -- layar masih di menu): keluar dulu supaya server melepas karakter hantu, lalu masuk
-    -- lagi lewat menu. Terakhir sambungkan ulang (Refs.World bisa basi) lalu cek lagi.
-    enterOnce = function(world)
-        local ok, err
-        if Rejoin.inLobby() then
-            Rejoin.Status = "Masuk lewat layar menu (ketik nama + Enter)..."
-            pcall(Rejoin.enterViaGui, world)
-            if confirmEntered(world, 12) then return true end
-        end
-        ok, err = Guard.enterWorld(world)
+    -- Masuk world: jalur game dulu (cepat); kalau layar masih lobby, lewat layar menu; terakhir
+    -- sambungkan ulang (Refs.World bisa basi) lalu cek lagi.
+    local function enterOnce(world)
+        local ok, err = Guard.enterWorld(world)
         if ok and confirmEntered(world, 8) then return true end
         if Rejoin.inLobby() then
-            if ghosted() then
-                Rejoin.Status = "Status hantu: keluar dulu, masuk lagi lewat menu..."
-                pcall(function() Guard.leaveWorld() end)
-                task.wait(2.5)
-            else
-                Rejoin.Status = "Masuk lewat layar menu (ketik nama + Enter)..."
-            end
+            Rejoin.Status = "Masuk lewat layar menu..."
             pcall(Rejoin.enterViaGui, world)
             if confirmEntered(world, 12) then return true end
         end
         local rf = UI.Reconnect
-        if rf and not (Guard.anyRunning and Guard.anyRunning()) then
-            -- "Hubungkan ulang" menghentikan Farmer/Clear yang sedang jalan, jadi jalur
-            -- otomatis tidak boleh memanggilnya selagi ada fitur aktif (di video: Farmer
-            -- yang lagi nanam tiba-tiba berhenti dengan alasan "reconnecting to game").
+        if rf then
             pcall(rf)
             if confirmEntered(world, 4) then return true end
         end
         return false, err or "masih di layar lobby"
     end
 
-    enterAndResume = function(world, saved, reason)
+    local function enterAndResume(world, saved, reason)
         for try = 1, 3 do
             if not alive() then return false end
             local ok, err = enterOnce(world)
             if ok then
-                Rejoin.KickedAt = 0
                 task.wait(1.5)
                 if saved and saved.world == world then
                     resume(saved, reason)
@@ -11702,14 +11313,12 @@ do (function()
                 if Guard.anyRunning() then saved = Guard.snapshot() end
                 Guard.stopAll()
                 Rejoin.Status = "Keluar world..."
-                if not Guard.leaveWorld() and not Rejoin.lobbyUiShown() then
+                if not Guard.leaveWorld() then
                     Rejoin.Status = "Gagal keluar world"
                     notify("Auto Rejoin", Rejoin.Status, 4)
                     Rejoin.Busy = false
                     return
                 end
-                -- kalau layar memang sudah di menu (status hantu), gagal keluar tidak
-                -- apa-apa: lanjut masuk lagi lewat menu saja
                 task.wait(math.max(2, Rejoin.DelaySec))
             end
             if saved and saved.world ~= world then saved = nil end -- world lain: aktivitas tidak dilanjutkan
@@ -11723,20 +11332,11 @@ do (function()
         local outSince = nil
         while alive() do
             task.wait(2)
-            -- status hantu juga dianggap "di luar world": harus dipulihkan, bukan didiamkan
-            local out = Rejoin.inLobby() or ghosted()
+            local out = Rejoin.inLobby()
             -- v5.9.3: penanda "sedang pergi ke world drop" yang basi (Pabrik sudah mati di lobby)
             if Pabrik.Traveling and not Pabrik.Running then Pabrik.Traveling = false end
-            -- "Selalu kembali" (Keep) ATAU baru saja terlempar dari world (< 10 menit):
-            -- kasus terlempar harus dipulihkan otomatis walau Keep mati, kalau tidak
-            -- karakter diam di lobby selamanya sampai tombol Rejoin ditekan manual.
-            local kicked = os.clock() - (Rejoin.KickedAt or 0) < 600
-            -- Kalau ada fitur yang sedang jalan, kita PASTI lagi di dalam world yang sehat —
-            -- pengawas jangan ikut campur (deteksi lobby/hantu yang salah baca sesaat bisa
-            -- memicu masuk-ulang di tengah aktivitas).
-            local free = Rejoin.On and (Rejoin.Keep or kicked) and not Rejoin.Busy and not Rejoin.Leaving
-                and not Pabrik.Traveling and Guard.Mode == "idle"
-                and not (Guard.anyRunning and Guard.anyRunning())
+            local free = Rejoin.On and Rejoin.Keep and not Rejoin.Busy and not Rejoin.Leaving and not Pabrik.Traveling
+                and Guard.Mode == "idle"
             if not (out and free) then
                 outSince = nil
             else
@@ -11822,23 +11422,9 @@ do (function()
                 tried = true
                 Guard.enterWorld(saved.world)
             end
-            if ghosted() and os.clock() - t0 > 8 and os.clock() - (Rejoin.GhostAt or 0) > 20 then
-                -- game memasukkan kita "di data saja" (status hantu): keluar, masuk lewat menu
-                Rejoin.GhostAt = os.clock()
-                Rejoin.Status = "Rejoin: status hantu, masuk lewat menu..."
-                pcall(function() Guard.leaveWorld() end)
-                task.wait(2)
-                pcall(Rejoin.enterViaGui, saved.world)
-            end
             task.wait(2)
         end
-        if alive() and Guard.worldName() == saved.world and Rejoin.inLobby() then
-            -- nama world cocok tapi layar masih di menu: masuk lewat menu dulu
-            pcall(Rejoin.enterViaGui, saved.world)
-            local tw = os.clock()
-            while alive() and Rejoin.inLobby() and os.clock() - tw < 8 do task.wait(0.5) end
-        end
-        if alive() and Guard.worldName() == saved.world and not ghosted() then
+        if alive() and Guard.worldName() == saved.world then
             pcall(reconnectFn)
             task.wait(1)
             resume(saved, "Rejoin server")
@@ -11953,7 +11539,6 @@ local function reconnect(show)
     if Clear.Running then stopClear("Dihentikan: hubungkan ulang ke game") end
     if Farmer.Running then stopFarmer("Dihentikan: hubungkan ulang ke game") end
     Auto.resetReach()
-    Anim.fn, Anim.idx = nil, nil -- ikatan animasi dibuang SEBELUM scan (dicari ulang di bawah)
     -- 1) cari isi tas cepat lalu langsung isi dropdown (tidak menunggu scan getgc yang lama)
     if pcall(Anim.quickRefs) and Refs.Inv then
         pcall(doInvRefresh, true)
@@ -11966,7 +11551,8 @@ local function reconnect(show)
     findDropRefs(true)
     Auto.findTreeRefs()
     table.clear(DropFailUntil)
-    if not Anim.fn then pcall(Anim.findFast) end -- findRefs di atas mungkin sudah mengikatnya
+    Anim.fn, Anim.idx = nil, nil
+    pcall(Anim.findFast)
     if State.LiteMode then setLite(true) end
     if Misc.InfJump then hookJammer() end
     pcall(function() UI.RefInfo:SetDesc(refsText()) end)
@@ -12446,16 +12032,11 @@ task.spawn(function()
                 notify("Auto Connect", refsText(), 4)
             else
                 AC.Fails += 1
-                if AC.Fails == #DELAYS then
+                if AC.Fails < #DELAYS then
+                    AC.Pending, AC.NextAt = true, os.clock() + DELAYS[AC.Fails]
+                else
                     notify("Auto Connect", "Gagal terhubung otomatis. Tekan 'Hubungkan ke game' manual", 6)
                 end
-                -- Jangan menyerah total: world yang loading-nya lama bisa menghabiskan 8
-                -- percobaan awal sebelum data game siap — sesudah itu dulu tidak ada lagi
-                -- yang mencoba, referensi tetap "NO" sampai tombol Connect ditekan manual
-                -- (itu yang terjadi di video). Lanjutkan pelan-pelan tiap 30 detik selama
-                -- masih di dalam world.
-                AC.Pending = true
-                AC.NextAt = os.clock() + (AC.Fails < #DELAYS and DELAYS[AC.Fails] or 30)
             end
         end)
         if not okT then
