@@ -1341,7 +1341,9 @@ local function isGameFn(fn)
         if ok and res then return false end
     end
     local ok, src = pcall(debug.info, fn, "s")
-    if ok and type(src) == "string" and src ~= "" and not string.find(src, "GameGui", 1, true) then
+    if ok and type(src) == "string" and src ~= ""
+        and not string.find(src, "GameGui", 1, true)
+        and not string.find(src, "Client.Game", 1, true) then
         return false
     end
     return true
