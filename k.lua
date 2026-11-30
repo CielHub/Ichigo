@@ -642,6 +642,8 @@ I18N.EN = {
     ["Referensi game"] = "Game references",
     ["Hubungkan ke game"] = "Connect to game",
     ["Diagnosa Gerak"] = "Movement diagnostics",
+    ["Diagnosa Lobby"] = "Lobby diagnostics",
+    ["Salin laporan deteksi lobby & rejoin ke clipboard"] = "Copy lobby & rejoin detection report to clipboard",
     ["Salin laporan kontrol gerak ke clipboard"] = "Copy movement-control report to clipboard",
     ["Pakai setelah pindah world"] = "Use after changing worlds",
     ["Hubungkan ke game otomatis saat masuk / pindah world"] = "Connect to the game automatically when entering / changing worlds",
@@ -8218,7 +8220,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.2 | Tester",
+    Author = "v5.9.3 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -8929,10 +8931,22 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             if UI.SpamToggle then pcall(function() UI.SpamToggle:Set(true) end) end
             Spam.On = true
         end
-        if saved.build then
-            if stillBack(token) then Build.start() end
-        elseif saved.pabrik then
-            if stillBack(token) then Pabrik.start() end
+        if saved.build or saved.pabrik then
+            -- v5.9.3: start() hanya sekali coba lalu menyerah. Tunggu karakter & referensi siap dulu.
+            local t0 = os.clock()
+            while stillBack(token) and os.clock() - t0 < 25 do
+                local okP, ps = pcall(playerState)
+                if Refs.World and OrigIsDown and okP and ps then break end
+                task.wait(1)
+            end
+            if stillBack(token) then
+                if saved.build then Build.start() else Pabrik.start() end
+                if saved.pabrik and not saved.build then
+                    task.wait(3)
+                    -- sekali lagi kalau belum jalan (daftar tanaman / drop mungkin belum selesai dimuat)
+                    if stillBack(token) and not Pabrik.Running then Pabrik.start() end
+                end
+            end
         elseif saved.farm then
             -- Auto Farm memakai tile di sekitar karakter, jadi harus balik ke posisi awal
             local hx, hy = Auto.here()
@@ -11009,24 +11023,108 @@ do (function()
     local canFile = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
     local PENDING = "KzoyzOpus/rejoin_" .. tostring(LocalPlayer.UserId) .. ".json"
 
+    -- v5.9.3: deteksi lobby (layar pilih world) dari beberapa sinyal. Nama world di data game
+    -- bisa tersisa setelah terlempar, jadi nama kosong ATAU (tampilan tile & posisi karakter hilang).
+    function Rejoin.inLobby()
+        if Guard.worldName() == "" then return true end
+        local okV, view = pcall(getView)
+        local okP, ps = pcall(playerState)
+        return (not (okV and view)) and (not (okP and ps))
+    end
+
+    -- Cadangan kalau jalur game (Menu.enter / World.enter) tidak ketemu: isi kolom nama world
+    -- di layar menu lalu tekan tombol "Enter World" (cari tombol dulu, kolom nama = yang sekontainer).
+    function Rejoin.enterViaGui(name)
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not pg or not getconnections or name == "" then return false end
+        local function visible(o)
+            local x = o
+            while x and x ~= pg do
+                if x:IsA("GuiObject") and not x.Visible then return false end
+                if x:IsA("LayerCollector") and not x.Enabled then return false end
+                x = x.Parent
+            end
+            return true
+        end
+        local btn
+        for _, root in ipairs(pg:GetChildren()) do
+            if not btn and root.Name ~= "GameGui" and (not root:IsA("LayerCollector") or root.Enabled) then
+                for _, d in ipairs(root:GetDescendants()) do
+                    if d:IsA("TextLabel") or d:IsA("TextButton") then
+                        local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
+                        if t == "enter world" and visible(d) then
+                            local b = d
+                            while b and b ~= root and not b:IsA("GuiButton") do b = b.Parent end
+                            if not (b and b:IsA("GuiButton")) and d.Parent then
+                                b = nil
+                                for _, sib in ipairs(d.Parent:GetChildren()) do
+                                    if sib:IsA("GuiButton") then b = sib break end
+                                end
+                            end
+                            if b and b:IsA("GuiButton") then btn = b break end
+                        end
+                    end
+                end
+            end
+        end
+        if not btn then return false end
+        local box
+        local anc = btn.Parent
+        while anc and anc ~= pg and not box do
+            for _, d in ipairs(anc:GetDescendants()) do
+                if d:IsA("TextBox") and visible(d) then box = d break end
+            end
+            anc = anc.Parent
+        end
+        if not box then return false end
+        box.Text = tostring(name):upper()
+        task.wait(0.3)
+        for _, sig in ipairs({ btn.MouseButton1Click, btn.Activated }) do
+            local okC, cs = pcall(getconnections, sig)
+            if okC and type(cs) == "table" and #cs > 0 then
+                local fired = false
+                for _, c in ipairs(cs) do
+                    if pcall(function() c:Fire() end) then fired = true end
+                end
+                if fired then return true end
+            end
+        end
+        return false
+    end
+
     -- catat aktivitas selagi masih jalan
     task.spawn(function()
+        local stoppedSince = nil
         while alive() do
             local now = os.clock()
             local wn = Guard.worldName and Guard.worldName() or ""
-            if wn ~= "" and not Pabrik.Traveling then Rejoin.LastWorld = wn end
+            local lobby = Rejoin.inLobby()
+            if wn ~= "" and not lobby and not Pabrik.Traveling then Rejoin.LastWorld = wn end
             if Guard.anyRunning and Guard.anyRunning() and Guard.Mode == "idle" then
+                stoppedSince = nil
                 Rejoin.Last = Guard.snapshot()
                 Rejoin.LastAt = now
-            elseif now - Rejoin.LastAt > 3 and Guard.Mode == "idle" and wn ~= "" then
-                -- masih di world tapi aktivitas dihentikan sendiri: jangan dilanjutkan
-                Rejoin.Last = nil
+            else
+                stoppedSince = stoppedSince or now
+                -- v5.9.3: catatan hanya dibuang kalau aktivitas sudah berhenti > 8 detik DAN kita
+                -- benar-benar masih di dalam world (bukan terlempar ke lobby yang menghentikan aktivitas)
+                if now - stoppedSince > 8 and now - Rejoin.LastAt > 8 and Guard.Mode == "idle"
+                    and wn ~= "" and not lobby then
+                    Rejoin.Last = nil
+                end
             end
             task.wait(1)
         end
     end)
 
     local function resume(saved, reason)
+        -- v5.9.3: tunggu karakter muncul di world (Pabrik / Build butuh posisi karakter)
+        local t0 = os.clock()
+        while alive() and os.clock() - t0 < 12 do
+            local okP, ps = pcall(playerState)
+            if okP and ps then break end
+            task.wait(0.5)
+        end
         Guard.afterEnter()
         Rejoin.Count += 1
         Rejoin.Status = "Masuk lagi berhasil, lanjut aktivitas"
@@ -11100,10 +11198,29 @@ do (function()
         return Rejoin.LastWorld or ""
     end
 
+    -- Masuk world: jalur game dulu (cepat); kalau gagal coba lewat layar menu, lalu cek ulang
+    -- (bisa saja sudah masuk tapi data world lama / Refs.World basi -> sambungkan ulang).
+    local function enterOnce(world)
+        local ok, err = Guard.enterWorld(world)
+        if ok then return true end
+        if Rejoin.inLobby() then pcall(Rejoin.enterViaGui, world) end
+        local t0 = os.clock()
+        while alive() and os.clock() - t0 < 10 do
+            if Guard.worldName() == world and not Rejoin.inLobby() then return true end
+            task.wait(1)
+        end
+        local rf = UI.Reconnect
+        if rf then
+            pcall(rf)
+            if Guard.worldName() == world and not Rejoin.inLobby() then return true end
+        end
+        return false, err
+    end
+
     local function enterAndResume(world, saved, reason)
         for try = 1, 3 do
             if not alive() then return false end
-            local ok, err = Guard.enterWorld(world)
+            local ok, err = enterOnce(world)
             if ok then
                 task.wait(1.5)
                 if saved and saved.world == world then
@@ -11160,7 +11277,9 @@ do (function()
         local outSince = nil
         while alive() do
             task.wait(2)
-            local out = Guard.worldName() == ""
+            local out = Rejoin.inLobby()
+            -- v5.9.3: penanda "sedang pergi ke world drop" yang basi (Pabrik sudah mati di lobby)
+            if Pabrik.Traveling and not Pabrik.Running then Pabrik.Traveling = false end
             local free = Rejoin.On and Rejoin.Keep and not Rejoin.Busy and not Rejoin.Leaving and not Pabrik.Traveling
                 and Guard.Mode == "idle"
             if not (out and free) then
@@ -11172,7 +11291,7 @@ do (function()
                     outSince = nil
                     Rejoin.Busy = true
                     local saved = Rejoin.Last
-                    if saved and (saved.world ~= world or os.clock() - Rejoin.LastAt > 600) then saved = nil end
+                    if saved and (saved.world ~= world or os.clock() - Rejoin.LastAt > 1800) then saved = nil end
                     Rejoin.Status = "Di luar world, masuk ke " .. world .. "..."
                     enterAndResume(world, saved, "Kembali otomatis")
                     Rejoin.Busy = false
@@ -11386,6 +11505,8 @@ local function reconnect(show)
     if show then notify(show, refsText(), 5) end
 end
 
+UI.Reconnect = reconnect
+
 safe(function()
     Box.ConnMain:Button({
         Title = "Hubungkan ke game",
@@ -11412,6 +11533,59 @@ safe(function()
                 UI.AutoConn.Pending = true
                 UI.AutoConn.NextAt = os.clock() + 0.5
             end
+        end,
+    })
+end)
+
+safe(function()
+    Box.ConnMain:Button({
+        Title = "Diagnosa Lobby",
+        Desc = "Salin laporan deteksi lobby & rejoin ke clipboard",
+        Callback = function()
+            UI.later("diagLobby", function()
+                local L = {}
+                local function add(x) L[#L + 1] = tostring(x) end
+                local okV, view = pcall(getView)
+                local okP, ps = pcall(playerState)
+                local fg = Refs.World and rawget(Refs.World, "fg")
+                add("== Diagnosa Lobby | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
+                add("worldName: '" .. tostring(Guard.worldName()) .. "' | fg: " .. typeof(fg))
+                add("getView: " .. tostring(okV and view ~= nil) .. " | playerState: " .. tostring(okP and ps ~= nil))
+                add("inLobby: " .. tostring(Rejoin.inLobby()))
+                add("Menu.enter: " .. tostring(Refs.Menu and type(rawget(Refs.Menu, "enter")) == "function")
+                    .. " | World.enter: " .. tostring(Refs.World and type(rawget(Refs.World, "enter")) == "function")
+                    .. " | Menu.openPicker: " .. tostring(Refs.Menu and type(rawget(Refs.Menu, "openPicker")) == "function"))
+                add("Rejoin On=" .. tostring(Rejoin.On) .. " World=" .. tostring(Rejoin.World) .. " Keep=" .. tostring(Rejoin.Keep)
+                    .. " Server=" .. tostring(Rejoin.Server) .. " Busy=" .. tostring(Rejoin.Busy) .. " Delay=" .. tostring(Rejoin.DelaySec))
+                add("LastWorld: '" .. tostring(Rejoin.LastWorld) .. "' | Target: '" .. tostring(Rejoin.Target) .. "' | Last: " .. tostring(Rejoin.Last ~= nil)
+                    .. " (" .. string.format("%.0f", os.clock() - (Rejoin.LastAt or 0)) .. " dtk lalu)")
+                add("Pabrik.Running=" .. tostring(Pabrik.Running) .. " Traveling=" .. tostring(Pabrik.Traveling) .. " | Guard.Mode=" .. tostring(Guard.Mode))
+                add("Net.EVENTS: " .. tostring(NetOk and type(Net) == "table" and type(Net.EVENTS) == "table")
+                    .. " | WorldClosed remote: " .. tostring(WorldRemotes:FindFirstChild("WorldClosed") ~= nil))
+                local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+                local hits = {}
+                if pg then
+                    for _, root in ipairs(pg:GetChildren()) do
+                        if root.Name ~= "GameGui" then
+                            for _, d in ipairs(root:GetDescendants()) do
+                                if (d:IsA("TextLabel") or d:IsA("TextButton")) and #hits < 6 then
+                                    local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
+                                    if string.find(t, "enter world", 1, true) then
+                                        hits[#hits + 1] = d:GetFullName() .. " [" .. d.ClassName .. "] '" .. d.Text .. "'"
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+                add("-- teks 'enter world' di layar --")
+                for _, h in ipairs(hits) do add(h) end
+                local text = table.concat(L, "\n")
+                print(text)
+                local okc = false
+                if setclipboard then okc = pcall(setclipboard, text) end
+                notify("Diagnosa Lobby", okc and "Laporan disalin ke clipboard" or "setclipboard tidak ada, lihat console", 5)
+            end)
         end,
     })
 end)
