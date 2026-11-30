@@ -643,6 +643,8 @@ I18N.EN = {
     ["Hubungkan ke game"] = "Connect to game",
     ["Diagnosa Gerak"] = "Movement diagnostics",
     ["Diagnosa Lobby"] = "Lobby diagnostics",
+    ["Diagnosa Pohon & Animasi"] = "Tree & animation diagnostics",
+    ["Salin laporan deteksi pohon & animasi ke clipboard"] = "Copy tree & animation detection report to clipboard",
     ["Salin laporan deteksi lobby & rejoin ke clipboard"] = "Copy lobby & rejoin detection report to clipboard",
     ["Salin laporan kontrol gerak ke clipboard"] = "Copy movement-control report to clipboard",
     ["Pakai setelah pindah world"] = "Use after changing worlds",
@@ -1315,6 +1317,26 @@ local function isPunchFn(fn)
 end
 
 -- Fungsi game yang menggambar tangan karakter saat memukul / memasang
+-- v5.9.5: skor fungsi tangan = berapa dari 3 penanda ("forearm", "heldReach", "punchReach") yang ada.
+-- Dulu wajib ketiganya; kalau game mengganti satu nama, fungsi tangan tidak ketemu -> Animation: NO.
+function Anim.armScore(fn)
+    if not getconsts then return 0 end
+    if islclosure and not islclosure(fn) then return 0 end
+    if isexecutorclosure then
+        local okx, isx = pcall(isexecutorclosure, fn)
+        if okx and isx then return 0 end
+    end
+    local ok, consts = pcall(getconsts, fn)
+    if not ok or type(consts) ~= "table" then return 0 end
+    local a, b, c = false, false, false
+    for _, k in pairs(consts) do
+        if k == "forearm" then a = true
+        elseif k == "heldReach" then b = true
+        elseif k == "punchReach" then c = true end
+    end
+    return (a and 1 or 0) + (b and 1 or 0) + (c and 1 or 0)
+end
+
 function Anim.isArmFn(fn)
     if not getconsts then return false end
     if islclosure and not islclosure(fn) then return false end
@@ -1336,7 +1358,7 @@ function Anim.bind(fn)
     local su = (debug and debug.setupvalue) or setupvalue
     if not (gu and su) then return false end
     local vals, last = {}, 0
-    for i = 1, 16 do
+    for i = 1, 40 do
         local ok, v = pcall(gu, fn, i)
         if not ok then break end
         vals[i] = v
@@ -1344,7 +1366,9 @@ function Anim.bind(fn)
     end
     for i = 1, last - 1 do
         local v = vals[i]
-        if v == nil or (type(v) == "table" and rawget(v, "t") ~= nil and rawget(v, "facing") ~= nil) then
+        if v == nil or (type(v) == "table" and rawget(v, "t") ~= nil and rawget(v, "facing") ~= nil)
+            or (type(v) == "table" and type(rawget(v, "t")) == "number" and type(rawget(v, "x")) == "number"
+                and type(rawget(v, "y")) == "number") then
             Anim.fn, Anim.idx, Anim.set = fn, i, su
             return true
         end
@@ -1861,22 +1885,52 @@ local getUpvalues -- (didefinisikan di bawah)
 -- cukup periksa upvalue fungsi-fungsi itu (jauh lebih ringan dari scan getgc).
 function Anim.findFast()
     if not getconnections or Anim.fn then return Anim.fn ~= nil end
+    local queue, seen, n = {}, {}, 0
+    local function addSig(sig)
+        local ok, conns = pcall(getconnections, sig)
+        if ok and type(conns) == "table" then
+            for _, c in ipairs(conns) do
+                local okf, fn = pcall(function() return c.Function end)
+                if okf and type(fn) == "function" then queue[#queue + 1] = fn end
+            end
+        end
+    end
     for _, name in ipairs({ "RenderStepped", "Heartbeat", "PreRender", "Stepped" }) do
         local okS, sig = pcall(function() return RunService[name] end)
-        if okS and sig then
-            local ok, conns = pcall(getconnections, sig)
-            if ok and type(conns) == "table" then
-                for _, c in ipairs(conns) do
-                    local okf, fn = pcall(function() return c.Function end)
-                    if okf and type(fn) == "function" then
-                        for _, u in pairs(getUpvalues(fn)) do
-                            if type(u) == "function" and Anim.isArmFn(u) then
-                                Refs.Arm = u
-                                return Anim.bind(u)
-                            end
-                        end
-                    end
-                end
+        if okS and sig then addSig(sig) end
+    end
+    -- kode input (tombol pukul) berbagi variabel "aksi terakhir" dengan fungsi tangan
+    for _, name in ipairs({ "InputBegan", "InputEnded", "TouchTap", "TouchTapInWorld" }) do
+        local okS, sig = pcall(function() return UserInputService[name] end)
+        if okS and sig then addSig(sig) end
+    end
+    local best, bestScore = nil, 1
+    local i = 1
+    while i <= #queue and n < 500 do
+        local fn = queue[i]
+        i += 1
+        if not seen[fn] then
+            seen[fn] = true
+            n += 1
+            local sc = Anim.armScore(fn)
+            if sc >= 2 and sc > bestScore then best, bestScore = fn, sc end
+            if sc == 3 then break end
+            for _, u in pairs(getUpvalues(fn)) do
+                if type(u) == "function" and not seen[u] then queue[#queue + 1] = u end
+            end
+        end
+    end
+    if best then
+        Refs.Arm = best
+        if Anim.bind(best) then return true end
+    end
+    -- cadangan: cari lewat getgc (berat, maksimal sekali per menit)
+    if getgc and os.clock() >= (Anim.nextGc or 0) then
+        Anim.nextGc = os.clock() + 60
+        for _, v in ipairs(getgc(true)) do
+            if type(v) == "function" and Anim.armScore(v) >= 2 then
+                Refs.Arm = v
+                if Anim.bind(v) then return true end
             end
         end
     end
@@ -4554,6 +4608,39 @@ function Auto.treeShape(t)
     return mode, pk
 end
 
+-- v5.9.5: fungsi tooltip game (teks "... to harvest" / "(Punch to harvest)") pasti membaca data pohon.
+-- Cari fungsinya lewat konstanta string, lalu telusuri upvalue-nya (hasil di-cache; scan getgc maks 1x/menit).
+function Auto.treeTipFns()
+    if Auto.tipFns and (#Auto.tipFns > 0 or os.clock() < (Auto.tipScanAt or 0)) then return Auto.tipFns end
+    Auto.tipScanAt = os.clock() + 60
+    local list = {}
+    if getgc and getconsts then
+        for _, v in ipairs(getgc(true)) do
+            if #list >= 6 then break end
+            if type(v) == "function" and (not islclosure or islclosure(v)) then
+                local skip = false
+                if isexecutorclosure then
+                    local okx, isx = pcall(isexecutorclosure, v)
+                    skip = okx and isx
+                end
+                if not skip then
+                    local ok, consts = pcall(getconsts, v)
+                    if ok and type(consts) == "table" then
+                        for _, c in pairs(consts) do
+                            if type(c) == "string" and string.find(c, "to harvest", 1, true) then
+                                list[#list + 1] = v
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+    Auto.tipFns = list
+    return list
+end
+
 -- Cari data pohon lewat upvalue fungsi game (remote world, fungsi World, RunService, Net). Tanpa getgc.
 function Auto.findTreesDeep()
     local w = Refs.World
@@ -4570,8 +4657,26 @@ function Auto.findTreesDeep()
             Refs.Trees, Refs.TreeMode, Refs.TreeP = t, mode, pk
             return true
         end
+        -- v5.9.5: data pohon bisa dibungkus satu tingkat lagi (mis. trees.data); cek isi tabel ini
+        local c, nT = 0, 0
+        for _, v in pairs(t) do
+            c += 1
+            if c > 40 then break end
+            if type(v) == "table" and v ~= w and not seenT[v] then
+                nT += 1
+                if nT > 8 then break end
+                seenT[v] = true
+                local m2, p2 = Auto.treeShape(v)
+                if m2 then
+                    Refs.Trees, Refs.TreeMode, Refs.TreeP = v, m2, p2
+                    return true
+                end
+            end
+        end
         return false
     end
+    -- 0) v5.9.5: mulai dari fungsi tooltip game (yang menampilkan "to harvest")
+    for _, fn in ipairs(Auto.treeTipFns()) do addFn(fn) end
     -- 1) isi World langsung (tabel & fungsi)
     for _, v in pairs(w) do
         if type(v) == "table" then
@@ -8220,7 +8325,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.4 | Tester",
+    Author = "v5.9.5 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11640,6 +11745,165 @@ safe(function()
                 local okc = false
                 if setclipboard then okc = pcall(setclipboard, text) end
                 notify("Diagnosa Lobby", okc and "Laporan disalin ke clipboard" or "setclipboard tidak ada, lihat console", 5)
+            end)
+        end,
+    })
+end)
+
+safe(function()
+    Box.ConnMain:Button({
+        Title = "Diagnosa Pohon & Animasi",
+        Desc = "Salin laporan deteksi pohon & animasi ke clipboard",
+        Callback = function()
+            UI.later("diagPohon", function()
+                local L = {}
+                local function add(s) L[#L + 1] = tostring(s) end
+                local function short(s, n)
+                    s = tostring(s)
+                    if #s > n then s = string.sub(s, 1, n) .. "~" end
+                    return s
+                end
+                local function fnHead(fn)
+                    local name, srcs, np = "?", "?", "?"
+                    pcall(function() name = debug.info(fn, "n") end)
+                    pcall(function() srcs = debug.info(fn, "s") end)
+                    pcall(function() np = select(1, debug.info(fn, "a")) end)
+                    return ("name=%s params=%s src=%s"):format(tostring(name), tostring(np), short(srcs, 70))
+                end
+                local function consts(fn, filter)
+                    local out = {}
+                    if getconsts then
+                        local ok, cs = pcall(getconsts, fn)
+                        if ok and type(cs) == "table" then
+                            for _, c in pairs(cs) do
+                                if type(c) == "string" and #c > 1 and (not filter or filter(c)) then
+                                    out[#out + 1] = short(c, 30)
+                                    if #out >= 30 then break end
+                                end
+                            end
+                        end
+                    end
+                    return table.concat(out, " | ")
+                end
+                local function uvSummary(fn)
+                    local out = {}
+                    local gu = (debug and debug.getupvalue) or getupvalue
+                    if not gu then return "tidak ada getupvalue" end
+                    for i = 1, 40 do
+                        local ok, v = pcall(gu, fn, i)
+                        if not ok then break end
+                        local tv = typeof(v)
+                        local s = i .. ":" .. tv
+                        if tv == "table" then
+                            local ks, n = {}, 0
+                            pcall(function()
+                                for k, x in pairs(v) do
+                                    n += 1
+                                    if n <= 4 then ks[#ks + 1] = tostring(k) .. "=" .. typeof(x) end
+                                end
+                            end)
+                            local okS, mode, pk = pcall(Auto.treeShape, v)
+                            s = s .. "{" .. table.concat(ks, ",") .. (n > 4 and ",.." or "") .. "}"
+                                .. (okS and mode and (" TREE?" .. tostring(mode) .. "/" .. tostring(pk)) or "")
+                        elseif tv == "function" then
+                            local nm = "?"
+                            pcall(function() nm = debug.info(v, "n") end)
+                            s = s .. "(" .. tostring(nm) .. ")"
+                        end
+                        out[#out + 1] = s
+                    end
+                    return table.concat(out, "  ")
+                end
+
+                add("== Diagnosa Pohon & Animasi | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
+                add(refsText())
+                add("Trees: " .. (Refs.Trees and ("OK mode=" .. tostring(Refs.TreeMode) .. " p=" .. tostring(Refs.TreeP)) or "NIL"))
+                add("Anim.fn: " .. tostring(Anim.fn ~= nil) .. " idx=" .. tostring(Anim.idx) .. " | Refs.Arm: " .. tostring(Refs.Arm ~= nil))
+
+                -- World: nama kunci
+                if Refs.World then
+                    local ks, n = {}, 0
+                    pcall(function()
+                        for k, v in pairs(Refs.World) do
+                            n += 1
+                            if n > 70 then break end
+                            ks[#ks + 1] = tostring(k) .. ":" .. typeof(v)
+                        end
+                    end)
+                    add("World keys: " .. table.concat(ks, ", "))
+                end
+
+                -- tooltip pohon
+                add("-- fungsi tooltip ('to harvest') --")
+                local okT, tips = pcall(function()
+                    Auto.tipFns = nil
+                    return Auto.treeTipFns()
+                end)
+                if okT and #tips > 0 then
+                    for i, fn in ipairs(tips) do
+                        add(("T%d %s"):format(i, fnHead(fn)))
+                        add("  consts: " .. consts(fn))
+                        add("  upvalues: " .. uvSummary(fn))
+                    end
+                else
+                    add("tidak ketemu (" .. tostring(okT and "scan kosong" or tips) .. ")")
+                end
+
+                -- cek pohon di sekitar karakter: bandingkan 'sisa' dengan tooltip di layar
+                add("-- cek pohon dekat karakter (bandingkan sisa waktu dengan tooltip) --")
+                local okP, ps = pcall(playerState)
+                if okP and ps and Refs.World then
+                    local st = workspace:GetServerTimeNow()
+                    local cnt = 0
+                    local W = Refs.World.w
+                    for dy = -8, 8 do
+                        for dx = -14, 14 do
+                            local x, y = math.floor(ps.x) + dx, math.floor(ps.y) + dy
+                            local id = (x >= 0 and y >= 0 and x < W and y < Refs.World.h) and fgIdAt(x, y) or 0
+                            local it = id ~= 0 and ItemDB[id] or nil
+                            if it and it.kind == "seed" and cnt < 6 then
+                                cnt += 1
+                                local e = Auto.treeEntry and Auto.treeEntry(x, y)
+                                local pv = type(e) == "table" and e.p or nil
+                                local rem = pv and (pv + (it.grow or 0) - st) or nil
+                                add(("(%d,%d) %s grow=%s p=%s sisa=%s detik"):format(x, y, itemName(id), tostring(it.grow),
+                                    tostring(pv), rem and string.format("%.0f", rem) or "nil"))
+                            end
+                        end
+                    end
+                    if cnt == 0 then add("tidak ada seed di dekat karakter") end
+                else
+                    add("playerState / World belum ada")
+                end
+
+                -- animasi: kandidat fungsi tangan
+                add("-- kandidat fungsi tangan (penanda forearm/heldReach/punchReach) --")
+                if getgc then
+                    local n = 0
+                    for _, v in ipairs(getgc(true)) do
+                        if type(v) == "function" then
+                            local sc = Anim.armScore(v)
+                            if sc >= 1 then
+                                n += 1
+                                add(("A%d score=%d %s"):format(n, sc, fnHead(v)))
+                                add("  penanda: " .. consts(v, function(c)
+                                    return c == "forearm" or c == "heldReach" or c == "punchReach"
+                                        or string.find(string.lower(c), "reach", 1, true) ~= nil
+                                        or string.find(string.lower(c), "arm", 1, true) ~= nil
+                                end))
+                                add("  upvalues: " .. uvSummary(v))
+                                if n >= 4 then break end
+                            end
+                        end
+                    end
+                    if n == 0 then add("tidak ada fungsi dengan penanda tangan") end
+                end
+
+                local text = table.concat(L, "\n")
+                print(text)
+                local okc = false
+                if setclipboard then okc = pcall(setclipboard, text) end
+                notify("Diagnosa Pohon & Animasi", okc and "Laporan disalin ke clipboard" or "setclipboard tidak ada, lihat console", 5)
             end)
         end,
     })
