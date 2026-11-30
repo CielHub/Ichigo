@@ -8220,7 +8220,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.3 | Tester",
+    Author = "v5.9.4 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11023,73 +11023,113 @@ do (function()
     local canFile = type(writefile) == "function" and type(readfile) == "function" and type(isfile) == "function"
     local PENDING = "KzoyzOpus/rejoin_" .. tostring(LocalPlayer.UserId) .. ".json"
 
-    -- v5.9.3: deteksi lobby (layar pilih world) dari beberapa sinyal. Nama world di data game
-    -- bisa tersisa setelah terlempar, jadi nama kosong ATAU (tampilan tile & posisi karakter hilang).
+    -- v5.9.4: deteksi lobby (layar pilih world). Sinyal paling kuat = tombol "Enter World" milik
+    -- layar menu sedang tampil di layar. Nama world / data game bisa basi setelah terlempar,
+    -- jadi sinyal lama (nama kosong, tile & posisi hilang) hanya jadi cadangan.
+    local function pgui() return LocalPlayer:FindFirstChildOfClass("PlayerGui") end
+
+    local function guiVisible(o)
+        local pg = pgui()
+        local x = o
+        while x and x ~= pg do
+            if x:IsA("GuiObject") and not x.Visible then return false end
+            if x:IsA("LayerCollector") and not x.Enabled then return false end
+            x = x.Parent
+        end
+        return x ~= nil and x == pg
+    end
+
+    local menuRef, menuScanAt = nil, 0
+    local function findEnterLabel()
+        if menuRef and menuRef.Parent then return menuRef end
+        menuRef = nil
+        if os.clock() - menuScanAt < 6 then return nil end
+        menuScanAt = os.clock()
+        local pg = pgui()
+        if not pg then return nil end
+        for _, root in ipairs(pg:GetChildren()) do
+            if root.Name ~= "GameGui" then
+                for _, d in ipairs(root:GetDescendants()) do
+                    if d:IsA("TextLabel") or d:IsA("TextButton") then
+                        local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
+                        if t == "enter world" then
+                            menuRef = d
+                            return d
+                        end
+                    end
+                end
+            end
+        end
+        return nil
+    end
+
+    function Rejoin.lobbyUiShown()
+        local d = findEnterLabel()
+        if not d then return false end
+        local okV, v = pcall(guiVisible, d)
+        if not (okV and v) then return false end
+        local sz, pos = d.AbsoluteSize, d.AbsolutePosition
+        if sz.X <= 0 or sz.Y <= 0 then return false end
+        local cam = game:GetService("Workspace").CurrentCamera
+        local vp = cam and cam.ViewportSize
+        if vp and (pos.X + sz.X <= 0 or pos.Y + sz.Y <= 0 or pos.X >= vp.X or pos.Y >= vp.Y) then
+            return false
+        end
+        return true
+    end
+
     function Rejoin.inLobby()
+        if Rejoin.lobbyUiShown() then return true end
         if Guard.worldName() == "" then return true end
         local okV, view = pcall(getView)
         local okP, ps = pcall(playerState)
         return (not (okV and view)) and (not (okP and ps))
     end
 
-    -- Cadangan kalau jalur game (Menu.enter / World.enter) tidak ketemu: isi kolom nama world
-    -- di layar menu lalu tekan tombol "Enter World" (cari tombol dulu, kolom nama = yang sekontainer).
+    -- Cadangan kalau jalur game tidak jalan: isi kolom nama world di layar menu lalu tekan
+    -- "Enter World" (kolom nama = yang sekontainer dengan tombolnya).
     function Rejoin.enterViaGui(name)
-        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
-        if not pg or not getconnections or name == "" then return false end
-        local function visible(o)
-            local x = o
-            while x and x ~= pg do
-                if x:IsA("GuiObject") and not x.Visible then return false end
-                if x:IsA("LayerCollector") and not x.Enabled then return false end
-                x = x.Parent
-            end
-            return true
+        if not getconnections or name == "" then return false end
+        local label = findEnterLabel()
+        if not label then return false end
+        local btn = label
+        while btn and not btn:IsA("GuiButton") and btn.Parent and not btn.Parent:IsA("PlayerGui") do
+            btn = btn.Parent
         end
-        local btn
-        for _, root in ipairs(pg:GetChildren()) do
-            if not btn and root.Name ~= "GameGui" and (not root:IsA("LayerCollector") or root.Enabled) then
-                for _, d in ipairs(root:GetDescendants()) do
-                    if d:IsA("TextLabel") or d:IsA("TextButton") then
-                        local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
-                        if t == "enter world" and visible(d) then
-                            local b = d
-                            while b and b ~= root and not b:IsA("GuiButton") do b = b.Parent end
-                            if not (b and b:IsA("GuiButton")) and d.Parent then
-                                b = nil
-                                for _, sib in ipairs(d.Parent:GetChildren()) do
-                                    if sib:IsA("GuiButton") then b = sib break end
-                                end
-                            end
-                            if b and b:IsA("GuiButton") then btn = b break end
-                        end
-                    end
-                end
+        if not (btn and btn:IsA("GuiButton")) then
+            btn = nil
+            for _, sib in ipairs(label.Parent and label.Parent:GetChildren() or {}) do
+                if sib:IsA("GuiButton") then btn = sib break end
             end
         end
         if not btn then return false end
+        local pg = pgui()
         local box
         local anc = btn.Parent
         while anc and anc ~= pg and not box do
             for _, d in ipairs(anc:GetDescendants()) do
-                if d:IsA("TextBox") and visible(d) then box = d break end
+                if d:IsA("TextBox") and guiVisible(d) then box = d break end
             end
             anc = anc.Parent
         end
         if not box then return false end
         box.Text = tostring(name):upper()
         task.wait(0.3)
-        for _, sig in ipairs({ btn.MouseButton1Click, btn.Activated }) do
+        local function fire(sig, ...)
             local okC, cs = pcall(getconnections, sig)
-            if okC and type(cs) == "table" and #cs > 0 then
-                local fired = false
-                for _, c in ipairs(cs) do
-                    if pcall(function() c:Fire() end) then fired = true end
-                end
-                if fired then return true end
+            if okC and type(cs) == "table" then
+                for _, c in ipairs(cs) do pcall(function(...) c:Fire(...) end, ...) end
             end
         end
-        return false
+        for _, sig in ipairs({ btn.MouseButton1Down, btn.MouseButton1Up, btn.MouseButton1Click, btn.Activated }) do
+            fire(sig)
+        end
+        task.wait(2)
+        if Rejoin.inLobby() then
+            -- belum pindah: coba seperti menekan Enter di kolom nama
+            fire(box.FocusLost, true)
+        end
+        return true
     end
 
     -- catat aktivitas selagi masih jalan
@@ -11198,23 +11238,38 @@ do (function()
         return Rejoin.LastWorld or ""
     end
 
-    -- Masuk world: jalur game dulu (cepat); kalau gagal coba lewat layar menu, lalu cek ulang
-    -- (bisa saja sudah masuk tapi data world lama / Refs.World basi -> sambungkan ulang).
+    -- Berhasil = nama world cocok DAN bukan lobby, bertahan 1.5 detik (jangan percaya laporan jalur game)
+    local function confirmEntered(world, maxSec)
+        local t0 = os.clock()
+        local okSince = nil
+        while alive() and os.clock() - t0 < (maxSec or 10) do
+            if Guard.worldName() == world and not Rejoin.inLobby() then
+                okSince = okSince or os.clock()
+                if os.clock() - okSince >= 1.5 then return true end
+            else
+                okSince = nil
+            end
+            task.wait(0.5)
+        end
+        return false
+    end
+
+    -- Masuk world: jalur game dulu (cepat); kalau layar masih lobby, lewat layar menu; terakhir
+    -- sambungkan ulang (Refs.World bisa basi) lalu cek lagi.
     local function enterOnce(world)
         local ok, err = Guard.enterWorld(world)
-        if ok then return true end
-        if Rejoin.inLobby() then pcall(Rejoin.enterViaGui, world) end
-        local t0 = os.clock()
-        while alive() and os.clock() - t0 < 10 do
-            if Guard.worldName() == world and not Rejoin.inLobby() then return true end
-            task.wait(1)
+        if ok and confirmEntered(world, 8) then return true end
+        if Rejoin.inLobby() then
+            Rejoin.Status = "Masuk lewat layar menu..."
+            pcall(Rejoin.enterViaGui, world)
+            if confirmEntered(world, 12) then return true end
         end
         local rf = UI.Reconnect
         if rf then
             pcall(rf)
-            if Guard.worldName() == world and not Rejoin.inLobby() then return true end
+            if confirmEntered(world, 4) then return true end
         end
-        return false, err
+        return false, err or "masih di layar lobby"
     end
 
     local function enterAndResume(world, saved, reason)
@@ -11551,7 +11606,7 @@ safe(function()
                 add("== Diagnosa Lobby | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
                 add("worldName: '" .. tostring(Guard.worldName()) .. "' | fg: " .. typeof(fg))
                 add("getView: " .. tostring(okV and view ~= nil) .. " | playerState: " .. tostring(okP and ps ~= nil))
-                add("inLobby: " .. tostring(Rejoin.inLobby()))
+                add("inLobby: " .. tostring(Rejoin.inLobby()) .. " | lobbyUI tampil: " .. tostring(Rejoin.lobbyUiShown()))
                 add("Menu.enter: " .. tostring(Refs.Menu and type(rawget(Refs.Menu, "enter")) == "function")
                     .. " | World.enter: " .. tostring(Refs.World and type(rawget(Refs.World, "enter")) == "function")
                     .. " | Menu.openPicker: " .. tostring(Refs.Menu and type(rawget(Refs.Menu, "openPicker")) == "function"))
