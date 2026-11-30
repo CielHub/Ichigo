@@ -8274,7 +8274,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.6 | Tester",
+    Author = "v5.9.7 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11050,6 +11050,13 @@ end)() end
 -- "World Name:" lalu tekan Enter (handler menu game jalan penuh, layar menu tertutup).
 -- Jalur fungsi internal game dulu bikin bug: data world termuat & status "Rejoined",
 -- tapi tampilan tetap di lobby/menu.
+-- v5.9.7: status itu dinamai STATUS HANTU (server/pemain lain melihat kita di world,
+-- layar sendiri di menu). Perbaikannya: keberhasilan masuk wajib bukti nyata (state
+-- karakter aktif, bukan nama world saja); enterViaGui tidak lagi menumpuk Enter/klik
+-- saat loading (itu bisa membatalkan transisi); status hantu dipulihkan dengan
+-- keluar -> masuk lagi lewat menu; dan kasus terlempar dipulihkan otomatis oleh
+-- pengawas walau toggle "selalu kembali" mati (dulu diam di lobby sampai tombol
+-- "Rejoin world now" ditekan manual).
 -- Cara kerja:
 --   Terlempar dari world (event WorldClosed dari server):
 --     catat aktivitas -> tunggu -> masuk world yang sama lagi -> lanjut aktivitas.
@@ -11069,6 +11076,8 @@ local Rejoin = {
     LastWorld = "",     -- world terakhir yang dimasuki
     Last = nil,         -- catatan aktivitas terakhir
     LastAt = 0,
+    KickedAt = 0,       -- kapan terakhir terlempar dari world (pemulihan otomatis jalan
+                        -- walau toggle "selalu kembali" mati — beda dengan keluar sendiri)
     Busy = false,
     Count = 0,
     Status = "-",
@@ -11097,6 +11106,12 @@ do (function()
         return x ~= nil and x == pg
     end
 
+    -- Teks yang HANYA ada di layar pilih world (menu utama game). Dipakai berlapis supaya
+    -- deteksi "sedang di menu" tidak bergantung pada satu label saja.
+    local MENU_TEXTS = {
+        ["enter world"] = true, ["active worlds:"] = true, ["my worlds:"] = true,
+        ["recently visited worlds:"] = true,
+    }
     local menuRef, menuScanAt = nil, 0
     local function findEnterLabel()
         if menuRef and menuRef.Parent then return menuRef end
@@ -11110,13 +11125,16 @@ do (function()
                 if (d:IsA("TextLabel") or d:IsA("TextButton"))
                     and not (viewport and d:IsDescendantOf(viewport)) then
                     local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
-                    if t == "enter world" then return d end
+                    if MENU_TEXTS[t] then return d end
                 end
             end
             return nil
         end
+        local gg
         for _, root in ipairs(pg:GetChildren()) do
-            if root.Name ~= "GameGui" then
+            if root.Name == "GameGui" then
+                gg = root
+            else
                 local d = scan(root, nil)
                 if d then
                     menuRef = d
@@ -11124,10 +11142,9 @@ do (function()
                 end
             end
         end
-        -- v5.9.5: menu bisa saja tinggal di dalam GameGui (di luar viewport "World" tempat tile
-        -- digambar). Dulu root ini selalu dilewati, jadi label tidak ketemu, deteksi lobby gagal,
-        -- dan script mengira sudah masuk world padahal layar masih di menu.
-        local gg = pg:FindFirstChild("GameGui")
+        -- Menu bisa saja tinggal di dalam GameGui (di luar viewport "World" tempat tile
+        -- digambar). Root ini tidak boleh dilewati: kalau label tidak ketemu, deteksi lobby
+        -- gagal dan script mengira sudah masuk world padahal layar masih di menu.
         if gg then
             local d = scan(gg, gg:FindFirstChild("World"))
             if d then
@@ -11197,6 +11214,23 @@ do (function()
         return (not (okV and view)) and (not (okP and ps))
     end
 
+    -- Bukti NYATA karakter hidup di dalam world (state pemain aktif).
+    local function stateAlive()
+        local okP, ps = pcall(playerState)
+        return okP and ps ~= nil
+    end
+
+    -- STATUS HANTU: server/game menganggap kita SUDAH di dalam world (nama world terisi,
+    -- pemain lain melihat karakter kita berdiri di world), tapi layar kita masih di menu
+    -- dan karakter tidak aktif — fitur apa pun tidak bisa jalan. Nama world saja TIDAK
+    -- cukup sebagai bukti masuk; status ini harus dipulihkan, bukan dianggap berhasil.
+    local function ghosted()
+        if Guard.worldName() == "" then return false end
+        if Rejoin.lobbyUiShown() then return true end
+        return not stateAlive()
+    end
+    Rejoin.ghosted = ghosted
+
     -- Masuk world LEWAT LAYAR MENU (pendekatan utama v5.9.5): ketik nama world di kolom
     -- "World Name:" lalu tekan ENTER — persis seperti pemain melakukannya sendiri, jadi
     -- handler menu game jalan penuh (data world dimuat DAN layar menu ditutup).
@@ -11233,12 +11267,31 @@ do (function()
             end
             if not box then return false end
         end
+        local function fire(sig, ...)
+            if not getconnections then return end
+            local okC, cs = pcall(getconnections, sig)
+            if okC and type(cs) == "table" then
+                for _, c in ipairs(cs) do pcall(function(...) c:Fire(...) end, ...) end
+            end
+        end
+        -- Tunggu hasil satu percobaan dulu. PENTING (v5.9.7): jangan menumpuk Enter / klik
+        -- berulang selagi game memuat world — menu masih tampil beberapa detik itu normal,
+        -- dan handler menu yang kepicu lagi di tengah loading bisa membatalkan transisi:
+        -- server menerima kita masuk, tapi layar berhenti di menu (status hantu).
+        local function waitProgress(sec)
+            local t0 = os.clock()
+            while alive() and os.clock() - t0 < sec do
+                if not Rejoin.inLobby() then return true end
+                task.wait(0.4)
+            end
+            return not Rejoin.inLobby()
+        end
         -- 1) fokus ke kolom, ketik nama world
         pcall(function() box:CaptureFocus() end)
         task.wait(0.15)
         box.Text = name
         task.wait(0.15)
-        -- 2) tekan Enter beneran selagi kolom fokus
+        -- 2) tekan Enter beneran selagi kolom fokus, lalu TUNGGU loading-nya
         local vim
         pcall(function() vim = game:GetService("VirtualInputManager") end)
         if vim then
@@ -11248,19 +11301,10 @@ do (function()
                 vim:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
             end)
         end
-        task.wait(1)
-        if not Rejoin.inLobby() then return true end
-        local function fire(sig, ...)
-            if not getconnections then return end
-            local okC, cs = pcall(getconnections, sig)
-            if okC and type(cs) == "table" then
-                for _, c in ipairs(cs) do pcall(function(...) c:Fire(...) end, ...) end
-            end
-        end
-        -- 3) cadangan: lepas fokus dengan tanda Enter ditekan
+        if waitProgress(5) then return true end
+        -- 3) cadangan: lepas fokus dengan tanda Enter ditekan, tunggu lagi
         fire(box.FocusLost, true)
-        task.wait(1.5)
-        if not Rejoin.inLobby() then return true end
+        if waitProgress(4) then return true end
         -- 4) cadangan terakhir: klik tombol "Enter World"
         local label = findEnterLabel()
         if label then
@@ -11274,6 +11318,7 @@ do (function()
                 end
             end
         end
+        waitProgress(3)
         return true
     end
 
@@ -11284,7 +11329,10 @@ do (function()
             local now = os.clock()
             local wn = Guard.worldName and Guard.worldName() or ""
             local lobby = Rejoin.inLobby()
-            if wn ~= "" and not lobby and not Pabrik.Traveling then Rejoin.LastWorld = wn end
+            if wn ~= "" and not lobby and not Pabrik.Traveling then
+                Rejoin.LastWorld = wn
+                if stateAlive() then Rejoin.KickedAt = 0 end -- sudah aman di dalam world
+            end
             if Guard.anyRunning and Guard.anyRunning() and Guard.Mode == "idle" then
                 stoppedSince = nil
                 Rejoin.Last = Guard.snapshot()
@@ -11319,44 +11367,26 @@ do (function()
     end
 
     -- ===== terlempar dari world =====
+    local enterOnce, enterAndResume -- didefinisikan di bawah (dipakai bersama semua jalur masuk)
     local function onWorldClosed(msg)
         if not (Rejoin.On and Rejoin.World) or Rejoin.Busy or Pabrik.Traveling then return end
         if Guard.Mode == "away" or Guard.Mode == "out" then return end -- Penjaga yang keluar
+        Rejoin.KickedAt = os.clock() -- ingat: ini terlempar, bukan keluar sendiri
         local saved = Rejoin.Last
-        if not saved or saved.world == "" or os.clock() - Rejoin.LastAt > 10 then return end
+        local world = (saved and saved.world ~= "" and saved.world) or Rejoin.LastWorld or Guard.worldName()
+        if world == "" then return end
+        -- catatan aktivitas basi / beda world: tetap masuk lagi, tanpa melanjutkan aktivitas
+        if saved and (saved.world ~= world or os.clock() - Rejoin.LastAt > 10) then saved = nil end
         Rejoin.Busy = true
         task.spawn(function()
             Guard.stopAll()
             local text = tostring(msg or ""):gsub("`.", "")
-            Rejoin.Status = "Terlempar dari " .. saved.world .. ". Masuk lagi..."
-            Hook.send("rejoin", "Terlempar dari world " .. saved.world .. (text ~= "" and (" (" .. text .. ")") or ""))
+            Rejoin.Status = "Terlempar dari " .. world .. ". Masuk lagi..."
+            Hook.send("rejoin", "Terlempar dari world " .. world .. (text ~= "" and (" (" .. text .. ")") or ""))
             task.wait(Rejoin.DelaySec + 1.5) -- tunggu animasi pintu selesai
-            for try = 1, 3 do
-                if not (alive() and Rejoin.On) then break end
-                local ok, err = Guard.enterWorld(saved.world)
-                if ok then
-                    task.wait(1.5)
-                    if Rejoin.inLobby() then
-                        -- data world termuat tapi layar masih di menu: masuk lewat menu
-                        -- (ketik nama world + Enter) sebelum aktivitas dilanjutkan
-                        Rejoin.Status = "Data masuk, layar masih di menu. Masuk lewat menu..."
-                        pcall(Rejoin.enterViaGui, saved.world)
-                        local tw = os.clock()
-                        while alive() and Rejoin.inLobby() and os.clock() - tw < 8 do task.wait(0.5) end
-                    end
-                    if not Rejoin.inLobby() then
-                        resume(saved, "Masuk lagi")
-                        Rejoin.Busy = false
-                        return
-                    end
-                    err = "layar masih di menu/lobby"
-                end
-                Rejoin.Status = ("Gagal masuk (%d/3): %s"):format(try, tostring(err))
-                task.wait(10)
+            if alive() and Rejoin.On then
+                enterAndResume(world, saved, "Masuk lagi")
             end
-            Rejoin.Status = "Gagal masuk lagi ke " .. saved.world
-            notify("Auto Reconnect", Rejoin.Status, 5)
-            Hook.send("rejoin", Rejoin.Status)
             Rejoin.Busy = false
         end)
     end
@@ -11394,12 +11424,14 @@ do (function()
         return Rejoin.LastWorld or ""
     end
 
-    -- Berhasil = nama world cocok DAN bukan lobby, bertahan 1.5 detik (jangan percaya laporan jalur game)
+    -- Berhasil = nama world cocok DAN bukan lobby DAN state karakter benar-benar aktif,
+    -- bertahan 1.5 detik. Nama cocok saja tidak cukup (itu status hantu: data termuat,
+    -- server menganggap kita di dalam, tapi layar masih di menu).
     local function confirmEntered(world, maxSec)
         local t0 = os.clock()
         local okSince = nil
         while alive() and os.clock() - t0 < (maxSec or 10) do
-            if Guard.worldName() == world and not Rejoin.inLobby() then
+            if Guard.worldName() == world and not Rejoin.inLobby() and stateAlive() then
                 okSince = okSince or os.clock()
                 if os.clock() - okSince >= 1.5 then return true end
             else
@@ -11412,8 +11444,10 @@ do (function()
 
     -- Masuk world: kalau layar menu/lobby sedang tampil, masuk LEWAT MENU dulu (ketik nama
     -- world di kolom "World Name:" lalu Enter — pendekatan v5.9.5). Jalur fungsi internal
-    -- game jadi cadangan; terakhir sambungkan ulang (Refs.World bisa basi) lalu cek lagi.
-    local function enterOnce(world)
+    -- game jadi cadangan. Kalau berakhir STATUS HANTU (server menganggap kita di dalam,
+    -- layar masih di menu): keluar dulu supaya server melepas karakter hantu, lalu masuk
+    -- lagi lewat menu. Terakhir sambungkan ulang (Refs.World bisa basi) lalu cek lagi.
+    enterOnce = function(world)
         local ok, err
         if Rejoin.inLobby() then
             Rejoin.Status = "Masuk lewat layar menu (ketik nama + Enter)..."
@@ -11423,8 +11457,13 @@ do (function()
         ok, err = Guard.enterWorld(world)
         if ok and confirmEntered(world, 8) then return true end
         if Rejoin.inLobby() then
-            -- data world termuat tapi layar masih di menu: paksa lewat menu
-            Rejoin.Status = "Masuk lewat layar menu (ketik nama + Enter)..."
+            if ghosted() then
+                Rejoin.Status = "Status hantu: keluar dulu, masuk lagi lewat menu..."
+                pcall(function() Guard.leaveWorld() end)
+                task.wait(2.5)
+            else
+                Rejoin.Status = "Masuk lewat layar menu (ketik nama + Enter)..."
+            end
             pcall(Rejoin.enterViaGui, world)
             if confirmEntered(world, 12) then return true end
         end
@@ -11436,11 +11475,12 @@ do (function()
         return false, err or "masih di layar lobby"
     end
 
-    local function enterAndResume(world, saved, reason)
+    enterAndResume = function(world, saved, reason)
         for try = 1, 3 do
             if not alive() then return false end
             local ok, err = enterOnce(world)
             if ok then
+                Rejoin.KickedAt = 0
                 task.wait(1.5)
                 if saved and saved.world == world then
                     resume(saved, reason)
@@ -11477,12 +11517,14 @@ do (function()
                 if Guard.anyRunning() then saved = Guard.snapshot() end
                 Guard.stopAll()
                 Rejoin.Status = "Keluar world..."
-                if not Guard.leaveWorld() then
+                if not Guard.leaveWorld() and not Rejoin.lobbyUiShown() then
                     Rejoin.Status = "Gagal keluar world"
                     notify("Auto Rejoin", Rejoin.Status, 4)
                     Rejoin.Busy = false
                     return
                 end
+                -- kalau layar memang sudah di menu (status hantu), gagal keluar tidak
+                -- apa-apa: lanjut masuk lagi lewat menu saja
                 task.wait(math.max(2, Rejoin.DelaySec))
             end
             if saved and saved.world ~= world then saved = nil end -- world lain: aktivitas tidak dilanjutkan
@@ -11496,11 +11538,16 @@ do (function()
         local outSince = nil
         while alive() do
             task.wait(2)
-            local out = Rejoin.inLobby()
+            -- status hantu juga dianggap "di luar world": harus dipulihkan, bukan didiamkan
+            local out = Rejoin.inLobby() or ghosted()
             -- v5.9.3: penanda "sedang pergi ke world drop" yang basi (Pabrik sudah mati di lobby)
             if Pabrik.Traveling and not Pabrik.Running then Pabrik.Traveling = false end
-            local free = Rejoin.On and Rejoin.Keep and not Rejoin.Busy and not Rejoin.Leaving and not Pabrik.Traveling
-                and Guard.Mode == "idle"
+            -- "Selalu kembali" (Keep) ATAU baru saja terlempar dari world (< 10 menit):
+            -- kasus terlempar harus dipulihkan otomatis walau Keep mati, kalau tidak
+            -- karakter diam di lobby selamanya sampai tombol Rejoin ditekan manual.
+            local kicked = os.clock() - (Rejoin.KickedAt or 0) < 600
+            local free = Rejoin.On and (Rejoin.Keep or kicked) and not Rejoin.Busy and not Rejoin.Leaving
+                and not Pabrik.Traveling and Guard.Mode == "idle"
             if not (out and free) then
                 outSince = nil
             else
@@ -11586,6 +11633,14 @@ do (function()
                 tried = true
                 Guard.enterWorld(saved.world)
             end
+            if ghosted() and os.clock() - t0 > 8 and os.clock() - (Rejoin.GhostAt or 0) > 20 then
+                -- game memasukkan kita "di data saja" (status hantu): keluar, masuk lewat menu
+                Rejoin.GhostAt = os.clock()
+                Rejoin.Status = "Rejoin: status hantu, masuk lewat menu..."
+                pcall(function() Guard.leaveWorld() end)
+                task.wait(2)
+                pcall(Rejoin.enterViaGui, saved.world)
+            end
             task.wait(2)
         end
         if alive() and Guard.worldName() == saved.world and Rejoin.inLobby() then
@@ -11594,7 +11649,7 @@ do (function()
             local tw = os.clock()
             while alive() and Rejoin.inLobby() and os.clock() - tw < 8 do task.wait(0.5) end
         end
-        if alive() and Guard.worldName() == saved.world then
+        if alive() and Guard.worldName() == saved.world and not ghosted() then
             pcall(reconnectFn)
             task.wait(1)
             resume(saved, "Rejoin server")
