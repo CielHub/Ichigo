@@ -4458,10 +4458,11 @@ end
 -- Pohon siap kalau: waktu server >= waktu tanam + lama tumbuh (sama dengan game).
 -- Seed ditanam di tile kosong yang di bawahnya ada block.
 -- Cari data pohon dengan memindai SEMUA tabel di memori (getgc), divalidasi ke world yang
--- sedang dimuat: entri-entri tabel harus menunjuk tile yang sekarang berisi pohon (item
--- seed) dan semua entri punya bentuk yang sama. Cara ini TIDAK bergantung pada struktur
--- fungsi game (yang berubah antar versi) — cara struktur & upvalue bisa gagal total
--- walau world-nya penuh pohon (kasus "Trees: NO" padahal pohon di mana-mana).
+-- sedang dimuat: sebagian besar entri contoh harus menunjuk tile yang sekarang berisi
+-- pohon (item seed) dan membawa angka yang masuk akal sebagai waktu tanam menurut jam
+-- server. Cara ini TIDAK bergantung pada struktur fungsi game (yang berubah antar versi)
+-- — cara struktur & upvalue bisa gagal total walau world-nya penuh pohon (kasus
+-- "Trees: NO" padahal pohon di mana-mana).
 function Auto.findTreesGc()
     local w = Refs.World
     if not w or not getgc then return false end
@@ -4473,19 +4474,15 @@ function Auto.findTreesGc()
         local it = id and ItemDB[id]
         return it ~= nil and it.kind == "seed"
     end
-    -- Field waktu tanam dari sebuah entri: "p" / nama field angka lainnya / "#" (entri angka)
-    local function pKey(e)
-        if type(e) == "number" then return "#" end
-        if type(e) ~= "table" then return nil end
-        if type(rawget(e, "p")) == "number" then return "p" end
-        for fk, fv in pairs(e) do
-            if type(fv) == "number" then return fk end
-        end
-        return nil
-    end
-    -- Nilai sebuah kandidat: contoh s.d. 16 entri; semua harus berbentuk sama (field waktu
-    -- yang sama) dan sebagian besar menunjuk pohon hidup (sisanya entri basi pohon yang
-    -- sudah dipanen — memang begitu isi tabel pohon game).
+    -- Nilai sebuah kandidat dari contoh s.d. 16 entri. Semantiknya meniru validator
+    -- bawaan script (Auto.treeShape): sebuah entri "bagus" kalau di dalamnya ADA field
+    -- angka yang nilainya masuk akal sebagai waktu menurut jam server (jendela 90 hari)
+    -- DAN tile-nya sekarang berisi pohon. Field waktu TIDAK ditentukan di muka (itu
+    -- kegagalan v5.9.7: field pertama yang dipilih bisa bukan field waktu tanam, tabel
+    -- asli malah ditolak -> Trees NO) — tiap entri dicari field waktunya sendiri, lalu
+    -- field yang paling sering muncul jadi field resmi tabel ini. Cek waktu tetap wajib
+    -- (pelajaran v5.9.6: tanpa cek waktu, tabel mirip berangka ngawur lolos dan semua
+    -- pohon terbaca "sudah siap" -> Factory memanen pohon yang masih tumbuh).
     local function judge(t, mode)
         local samples = {}
         for k, v in pairs(t) do
@@ -4504,35 +4501,51 @@ function Auto.findTreesGc()
         end
         local n = #samples
         if n < 3 then return nil end
-        local pk = nil
-        for _, s in ipairs(samples) do
-            local ek = pKey(s.v)
-            if ek then pk = ek break end
-        end
-        if not pk then return nil end
         local st = workspace:GetServerTimeNow()
-        local shaped, onSeed, onTime = 0, 0, 0
-        for _, s in ipairs(samples) do
-            if pKey(s.v) == pk then shaped += 1 end
-            if seedAt(s.x, s.y) then onSeed += 1 end
-            local tv = (pk == "#") and s.v or rawget(s.v, pk)
-            -- Waktu tanam HARUS masuk akal sebagai waktu server: tidak di masa depan dan
-            -- tidak lebih dari 90 hari yang lalu (patokan yang sama dengan treeShape).
-            -- Tanpa cek ini, tabel mirip yang field angkanya bukan waktu tanam (angka kecil
-            -- / basis lain) bisa lolos: waktu siapnya terhitung jauh di masa lalu, SEMUA
-            -- pohon terbaca "sudah siap" -> Factory memanen pohon yang masih tumbuh.
-            if type(tv) == "number" and tv <= st + 300 and st - tv < 90 * 86400 then onTime += 1 end
+        local function inWindow(d, futureOk)
+            if d < -90 * 86400 then return false end
+            if futureOk then return d < 90 * 86400 end
+            return d <= 300
         end
-        if shaped < n then return nil end
-        local misses = (n >= 8) and (n // 4) or 1
-        if onSeed < n - misses or onSeed < 2 then return nil end
-        if onTime < n - misses then return nil end
-        return pk
+        -- Field waktu pada satu entri ("p" didahulukan, lalu field angka lain;
+        -- "#" kalau entrinya angka itu sendiri)
+        local function timeField(e, futureOk)
+            if type(e) == "number" then
+                return inWindow(e - st, futureOk) and "#" or nil
+            end
+            if type(e) ~= "table" then return nil end
+            local pv = rawget(e, "p")
+            if type(pv) == "number" and inWindow(pv - st, futureOk) then return "p" end
+            for fk, fv in pairs(e) do
+                if type(fv) == "number" and inWindow(fv - st, futureOk) then return fk end
+            end
+            return nil
+        end
+        local function score(futureOk)
+            local good, counts = 0, {}
+            for _, s in ipairs(samples) do
+                local fk = timeField(s.v, futureOk)
+                if fk and seedAt(s.x, s.y) then
+                    good += 1
+                    counts[fk] = (counts[fk] or 0) + 1
+                end
+            end
+            -- minimal separuh contoh harus bagus (toleransi entri basi ala treeShape)
+            if good < 2 or good * 2 < n then return nil end
+            local best, bestN = nil, 0
+            for fk, c in pairs(counts) do
+                if c > bestN then best, bestN = fk, c end
+            end
+            if not best or bestN * 2 < good then return nil end
+            return (best == "#") and "p" or best
+        end
+        -- utamakan tafsir waktu tanam (masa lalu); jendela dua arah cuma cadangan
+        return score(false) or score(true)
     end
     for _, t in ipairs(getgc(true)) do
         if type(t) == "table" and t ~= w and getmetatable(t) == nil and rawget(t, "fg") == nil then
             local k0, v0 = next(t)
-            if pKey(v0) then
+            if type(v0) == "table" or type(v0) == "number" then
                 if type(k0) == "number" and k0 >= 0 and k0 < W * H then
                     local pk = judge(t, "idx")
                     if pk then
@@ -8449,7 +8462,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.7 | Tester",
+    Author = "v5.9.8 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
