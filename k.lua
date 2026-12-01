@@ -2587,6 +2587,25 @@ local function raymanAct(dir)
     end
 end
 
+-- Diisi di bagian data pohon (treeReadyAt didefinisikan di bawah farmLoop):
+-- kapan pohon di sebuah tile siap panen.
+local TreeReadyAt = nil
+
+-- Tile ini berisi pohon yang BELUM siap panen? Sesi place/break (farmLoop — dipakai Auto
+-- Farm, fase BREAK Pabrik, dan sesi break Build) tidak boleh memukul pohon yang masih
+-- tumbuh: memukulnya sampai pecah cuma menghancurkan pohon itu. Pohon yang sudah siap
+-- panen boleh dipukul (itu sama dengan memanennya). Kalau data pohon belum ketemu,
+-- semua pohon dianggap belum siap (jangan dipukul dulu).
+local function treeGuard(x, y)
+    local id = tileAt("fg", x, y)
+    if not id or id == 0 then return false end
+    local it = ItemDB[id]
+    if not (it and it.kind == "seed") then return false end
+    if not TreeReadyAt then return true end
+    local ra = TreeReadyAt(x, y, id)
+    return not (ra and workspace:GetServerTimeNow() >= ra)
+end
+
 local function farmLoop(runId)
     local lastStatus = 0
     while State.Running and alive() and State.RunId == runId do
@@ -2663,15 +2682,21 @@ local function farmLoop(runId)
                 for i, a in ipairs(hits) do
                     if not State.Running then break end
                     if i > 1 then task.wait(0.05) end -- jarak antar tile seperti animasi Rayman
-                    local r = tryBreak(a.x, a.y)
-                    a.n += 1
-                    if r then hit, acted = true, true end
-                    if r == "broke" then broke = true end
-                    -- selesai kalau kosong / tidak bisa dipecah / sudah habis sampai background
-                    if r == nil or a.n > 80 or (r == "broke" and not breakableAt(a.x, a.y)) then
+                    if treeGuard(a.x, a.y) then
+                        -- pohon belum siap panen: lewati, jangan dipukul/dipecah
                         a.done = true
+                        a.used = true
+                    else
+                        local r = tryBreak(a.x, a.y)
+                        a.n += 1
+                        if r then hit, acted = true, true end
+                        if r == "broke" then broke = true end
+                        -- selesai kalau kosong / tidak bisa dipecah / sudah habis sampai background
+                        if r == nil or a.n > 80 or (r == "broke" and not breakableAt(a.x, a.y)) then
+                            a.done = true
+                        end
+                        a.used = true
                     end
-                    a.used = true
                 end
 
                 -- tile yang barusan dipukul pindah ke belakang antrian (bergantian)
@@ -4432,6 +4457,83 @@ end
 ---------------------------------------------------------------------
 -- Pohon siap kalau: waktu server >= waktu tanam + lama tumbuh (sama dengan game).
 -- Seed ditanam di tile kosong yang di bawahnya ada block.
+-- Cari data pohon dengan memindai SEMUA tabel di memori (getgc), divalidasi ke world yang
+-- sedang dimuat: entri-entri tabel harus menunjuk tile yang sekarang berisi pohon (item
+-- seed) dan semua entri punya bentuk yang sama. Cara ini TIDAK bergantung pada struktur
+-- fungsi game (yang berubah antar versi) — cara struktur & upvalue bisa gagal total
+-- walau world-nya penuh pohon (kasus "Trees: NO" padahal pohon di mana-mana).
+function Auto.findTreesGc()
+    local w = Refs.World
+    if not w or not getgc then return false end
+    local W, H = w.w, w.h
+    if type(W) ~= "number" or type(H) ~= "number" then return false end
+    local function seedAt(x, y)
+        local row = w.fg[y]
+        local id = row and row[x]
+        local it = id and ItemDB[id]
+        return it ~= nil and it.kind == "seed"
+    end
+    -- Field waktu tanam dari sebuah entri: "p" / nama field angka lainnya / "#" (entri angka)
+    local function pKey(e)
+        if type(e) == "number" then return "#" end
+        if type(e) ~= "table" then return nil end
+        if type(rawget(e, "p")) == "number" then return "p" end
+        for fk, fv in pairs(e) do
+            if type(fv) == "number" then return fk end
+        end
+        return nil
+    end
+    -- Nilai sebuah kandidat: contoh s.d. 16 entri; semua harus berbentuk sama (field waktu
+    -- yang sama) dan sebagian besar menunjuk pohon hidup (sisanya entri basi pohon yang
+    -- sudah dipanen — memang begitu isi tabel pohon game).
+    local function judge(t, mode)
+        local sampled, shaped, onSeed, pk = 0, 0, 0, nil
+        for k, v in pairs(t) do
+            local x, y
+            if mode == "idx" then
+                if type(k) ~= "number" or k < 0 or k >= W * H then continue end
+                x, y = k % W, k // W
+            else
+                if type(k) ~= "string" then continue end
+                local a, b = string.match(k, "^(%d+),(%d+)$")
+                if not a then continue end
+                x, y = tonumber(a), tonumber(b)
+            end
+            sampled += 1
+            local ek = pKey(v)
+            if not pk then pk = ek end
+            if ek and ek == pk then shaped += 1 end
+            if seedAt(x, y) then onSeed += 1 end
+            if sampled >= 16 then break end
+        end
+        if sampled < 3 or shaped < sampled then return nil end
+        local misses = (sampled >= 8) and (sampled // 4) or 1
+        if onSeed < sampled - misses or onSeed < 2 then return nil end
+        return pk or "p"
+    end
+    for _, t in ipairs(getgc(true)) do
+        if type(t) == "table" and t ~= w and getmetatable(t) == nil and rawget(t, "fg") == nil then
+            local k0, v0 = next(t)
+            if pKey(v0) then
+                if type(k0) == "number" and k0 >= 0 and k0 < W * H then
+                    local pk = judge(t, "idx")
+                    if pk then
+                        Refs.Trees, Refs.TreeMode, Refs.TreeP = t, "idx", pk
+                        return true
+                    end
+                elseif type(k0) == "string" and string.match(k0, "^%d+,%d+$") then
+                    local pk = judge(t, "xy")
+                    if pk then
+                        Refs.Trees, Refs.TreeMode, Refs.TreeP = t, "xy", pk
+                        return true
+                    end
+                end
+            end
+        end
+    end
+    return false
+end
+
 local function findTreeRefs()
     Refs.Trees, Refs.TreeMode, Refs.TreeP = nil, nil, nil
     -- 1) cara utama (game v1159+): ikuti fungsi World.tileChanged -> fungsi simpan pohon.
@@ -4461,7 +4563,10 @@ local function findTreeRefs()
             end
         end
     end
-    -- 3) cadangan: telusuri upvalue lebih dalam (butuh world yang sudah ada pohonnya)
+    -- 3) pindai memori (getgc) + validasi ke pohon yang benar-benar terlihat di world ini
+    local okG, foundG = pcall(Auto.findTreesGc)
+    if okG and foundG then return true end
+    -- 4) cadangan: telusuri upvalue lebih dalam (butuh world yang sudah ada pohonnya)
     if Auto.findTreesDeep then pcall(Auto.findTreesDeep) end
     return Refs.Trees ~= nil
 end
@@ -4746,6 +4851,7 @@ local function treeReadyAt(x, y, id)
     if type(t) ~= "table" or type(t.p) ~= "number" then return nil end
     return t.p + (it.grow or 0)
 end
+TreeReadyAt = treeReadyAt -- untuk gerbang pukul pohon di farmLoop (lihat treeGuard)
 
 -- Bisa tanam seed di sini? (seedId kosong = seed Farmer)
 local function plantSpotOk(x, y, seedId)
@@ -8325,7 +8431,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.5 | Tester",
+    Author = "v5.9.6 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
