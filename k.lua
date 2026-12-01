@@ -210,6 +210,7 @@ local Pabrik = {
     SeedId = nil,
     BlockId = nil,
     WholeWorld = false,  -- tanam & panen di seluruh world (bukan hanya lahan)
+    Order = "Terdekat",  -- urutan panen: "Terdekat" | "Bawah dulu" | "Atas dulu" (khusus Pabrik)
     Tiles = {},          -- tile break, relatif ke posisi break ("dx,dy")
     BreakX = -1, BreakY = -1,
     BreakSec = 60,       -- lama 1 sesi break sebelum cek pohon lagi
@@ -4982,7 +4983,7 @@ local function farmerWorkInReach(s)
                                 skipTile(FC.skip, idx, 120)
                             end
                         end
-                    elseif doPlant and id == 0 and fcPlantOk(idx) and (not FC.row or FC.row.y == ty)
+                    elseif doPlant and id == 0 and fcPlantOk(idx) and (FC.plantAll or not FC.row or FC.row.y == ty)
                         and plantSpotOk(tx, ty, FC.seed) then
                         plant[#plant + 1] = { x = tx, y = ty, idx = idx }
                     end
@@ -4994,7 +4995,21 @@ local function farmerWorkInReach(s)
         if a.x ~= b.x then return a.x < b.x end
         return a.y < b.y
     end
-    table.sort(harvest, byX)
+    -- urutan panen per baris (FC.order, khusus Pabrik): selesaikan baris sesuai arah
+    -- pilihan, dalam satu baris dari kiri ke kanan
+    local hsort = byX
+    if FC.order == "Bawah dulu" then
+        hsort = function(a, b)
+            if a.y ~= b.y then return a.y > b.y end
+            return a.x < b.x
+        end
+    elseif FC.order == "Atas dulu" then
+        hsort = function(a, b)
+            if a.y ~= b.y then return a.y < b.y end
+            return a.x < b.x
+        end
+    end
+    table.sort(harvest, hsort)
     table.sort(plant, byX)
 
     local done, got = 0, 0
@@ -5044,6 +5059,9 @@ local function farmerScan(px, py, maxN, filter)
     local w = Refs.World
     local W, H = w.w, w.h
     local best = {}
+    -- mode urutan baris (FC.order, khusus Pabrik): kandidat panen dikumpulkan semua,
+    -- diurutkan per baris sesudah pindai (bukan berdasarkan jarak)
+    local rowBest = (FC.order == "Bawah dulu" or FC.order == "Atas dulu") and {} or nil
     local now = os.clock()
     local st = workspace:GetServerTimeNow()
     local nextReady = nil
@@ -5062,6 +5080,12 @@ local function farmerScan(px, py, maxN, filter)
                         if not skipped(FC.skip, idx, now) then
                             if filter and not filter[idx] then
                                 skipTile(FC.skip, idx, 60)
+                            elseif rowBest then
+                                if canWorkAt(x, y) then
+                                    rowBest[#rowBest + 1] = { x = x, y = y, idx = idx, kind = "harvest" }
+                                else
+                                    skipTile(FC.skip, idx, 120)
+                                end
                             else
                                 local dx, dy = x - px, (y - py) * 1.3
                                 local d = dx * dx + dy * dy
@@ -5105,7 +5129,40 @@ local function farmerScan(px, py, maxN, filter)
             if not FC.run() or not alive() then break end
         end
     end
+    if rowBest and #rowBest > 0 then
+        local bawah = FC.order == "Bawah dulu"
+        table.sort(rowBest, function(a, b)
+            if a.y ~= b.y then
+                if bawah then return a.y > b.y end
+                return a.y < b.y
+            end
+            return a.x < b.x
+        end)
+        for i = 1, math.min(maxN, #rowBest) do best[i] = rowBest[i] end
+    end
     if #best > 0 or not doPlant then return best, nextReady end
+
+    if FC.plantAll then
+        -- tanam cepat (Pabrik): targetkan beberapa tile kosong sekaligus dari SEMUA baris,
+        -- yang terdekat dulu. Di tiap pemberhentian, semua tile kosong yang terjangkau
+        -- (segaris / atas / bawah) langsung diisi oleh farmerWorkInReach.
+        local all = {}
+        for _, list in pairs(rows) do
+            for _, t in ipairs(list) do
+                if plantSpotOk(t.x, t.y, FC.seed) then
+                    local dx, dy = t.x - px, (t.y - py) * 1.3
+                    t.d = dx * dx + dy * dy
+                    all[#all + 1] = t
+                else
+                    skipTile(FC.skip, t.idx, 120)
+                end
+            end
+        end
+        table.sort(all, function(a, b) return a.d < b.d end)
+        local out = {}
+        for i = 1, math.min(maxN, #all) do out[i] = all[i] end
+        return out, nextReady
+    end
 
     -- tanam rapi: baris yang sedang dikerjakan dulu, lalu baris terdekat
     local lock = FC.row and FC.row.y
@@ -5761,16 +5818,21 @@ end
 -- PABRIK
 ---------------------------------------------------------------------
 -- Fase (berputar terus):
---   PANEN : panen semua pohon siap di lahan (berhenti kalau block / seed hampir 200)
---   TANAM : tanam seed di semua tile lahan yang kosong
---   BREAK : jalan ke posisi break, Auto Farm (place + break) di tile pabrik sampai block HABIS
---           (tidak diselingi cek pohon; berhenti hanya kalau seed harus di-drop / penuh / macet)
+--   PANEN : panen semua pohon siap di lahan. Block menumpuk di inventori; seed yang
+--           jatuh dari panen DITAHAN (tidak ditanam di fase ini).
+--   BREAK : dimulai saat block >= BREAK_AT (170): jalan ke posisi break, Auto Farm
+--           (place + break) di tile pabrik sampai block HABIS. Juga jalan sebagai
+--           "flush" saat pohon habis total walau block < 170, atau saat seed hampir
+--           penuh (siklus dimajukan supaya seed tidak mubazir).
+--   TANAM : tanam semua seed (hasil panen + hasil break) ke tile lahan yang kosong,
+--           mode cepat: semua tile kosong terjangkau diisi per pemberhentian.
 --   TUNGGU: tunggu pohon siap, lalu kembali ke PANEN
 --   Kapan saja seed >= batas drop -> pergi drop (seed - sisakan), lalu pulang.
 -- Inventori maksimal 200 per item, jadi semua fase dijaga supaya tidak penuh.
 -- Drop yang jatuh di tempat drop tidak di-collect lagi.
 local BOOT_SEEDS = 10 -- (mode produksi) cukup seed segini untuk mulai tanam
 local CAP = 190       -- batas aman jumlah item (maksimal 200 per item)
+local BREAK_AT = 170  -- fase BREAK dimulai saat block sebanyak ini (biar sekali jalan banyak)
 
 local function pabrikCfg(o, harvest, plant)
     local plantSet, area = nil, nil
@@ -5790,6 +5852,8 @@ local function pabrikCfg(o, harvest, plant)
         plantSet = plantSet,
         exclude = o.exclude,
         row = Pabrik.Row,
+        order = Pabrik.Order, -- urutan panen per baris (khusus Pabrik; Farmer tidak mengisi ini)
+        plantAll = true,      -- tanam cepat: isi semua tile kosong terjangkau, tanpa kunci baris
         collect = true,
         status = function(t) Pabrik.Status = t end,
         onHarvest = function() Pabrik.Harvested += 1 end,
@@ -6048,29 +6112,29 @@ local function pabrikStep(o)
     end
 
     if o.phase == "panen" then
-        -- 1x panen bisa kena beberapa pohon, jadi sisakan ruang ~20 item
-        if blocks >= CAP - 20 or seeds >= CAP - 20 then
-            o.phase = "tanam"
+        -- Ambang siklus tercapai -> langsung BREAK (tanam TIDAK nyelip di tengah panen):
+        -- block sudah >= 170, atau seed hampir penuh (siklus dimajukan supaya seed
+        -- hasil panen tidak mubazir). 1x panen bisa kena beberapa pohon, jadi ambang
+        -- 170 menyisakan ruang dari batas inventori 200.
+        if blocks >= BREAK_AT or seeds >= CAP - 20 then
+            o.phase = "break"
             return "next"
         end
         FC = pabrikCfg(o, true, false)
         local r = fieldStep()
         if r == "idle" then
             o.idleAt = os.clock()
-            o.phase = "tanam"
+            local n, nxt = readyTreeCount(o.whole)
+            if blocks > 0 and n == 0 and not nxt then
+                o.phase = "break" -- flush: pohon habis total, break sisa block seadanya
+            elseif blocks == 0 and seeds > 0 and n == 0 and not nxt then
+                o.phase = "tanam" -- belum ada pohon sama sekali: tanam seed biar tumbuh
+            else
+                o.phase = "tunggu" -- masih ada pohon tumbuh: block ditahan, lanjut nanti
+            end
             return "next"
         end
         return r
-    end
-
-    if o.phase == "tanam" then
-        if seeds > 0 then
-            FC = pabrikCfg(o, false, true)
-            local r = fieldStep()
-            if r ~= "idle" then return r end
-        end
-        o.phase = "break"
-        return "next"
     end
 
     if o.phase == "break" then
@@ -6082,9 +6146,19 @@ local function pabrikStep(o)
             want = blocks > 0 and seeds < BOOT_SEEDS and nxt == nil
         end
         if want and breakReady() and pabrikBreak(o) then
-            -- block masih ada: lanjut break (habiskan dulu), block habis: tanam
-            o.phase = (o.breakMode == "always" and invCount(o.block) > 0) and "break" or "tanam"
+            -- habis break SELALU tanam: seed hasil break + seed sisa panen ditanam sekarang
+            o.phase = "tanam"
             return "break"
+        end
+        o.phase = "tanam"
+        return "next"
+    end
+
+    if o.phase == "tanam" then
+        if seeds > 0 then
+            FC = pabrikCfg(o, false, true)
+            local r = fieldStep()
+            if r ~= "idle" then return r end
         end
         o.phase = "tunggu"
         return "next"
@@ -6096,11 +6170,15 @@ local function pabrikStep(o)
         o.phase = "panen"
         return "next"
     end
-    if o.breakMode == "always" and blocks > 0 and breakReady() then
+    if o.breakMode == "always" and blocks >= BREAK_AT and breakReady() then
         o.phase = "break"
         return "next"
     end
-    if seeds > 0 and os.clock() - (o.plantAt or 0) > 10 then
+    if blocks > 0 and n == 0 and not nxt and breakReady() then
+        o.phase = "break" -- flush dari tunggu (mis. pohon habis dipanen orang lain)
+        return "next"
+    end
+    if seeds > 0 and blocks == 0 and os.clock() - (o.plantAt or 0) > 10 then
         o.plantAt = os.clock() -- sesekali cek tile kosong (misal pohon dipanen orang lain)
         o.phase = "tanam"
         return "next"
@@ -8462,7 +8540,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.8 | Tester",
+    Author = "v5.9.9 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11142,6 +11220,16 @@ do (function()
             Desc = "Mati = hanya di lahan (tab Lahan)",
             Value = Pabrik.WholeWorld,
             Callback = function(on) Pabrik.WholeWorld = on end,
+        })
+    end)
+
+    safe(function()
+        pCtl:Dropdown({
+            Title = "Urutan panen",
+            Desc = "Bawah / Atas dulu = sapu per baris; Terdekat = yang paling dekat dari karakter",
+            Values = { "Terdekat", "Bawah dulu", "Atas dulu" },
+            Value = Pabrik.Order,
+            Callback = function(opt) Pabrik.Order = opt end,
         })
     end)
 
