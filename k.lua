@@ -4487,7 +4487,7 @@ function Auto.findTreesGc()
     -- yang sama) dan sebagian besar menunjuk pohon hidup (sisanya entri basi pohon yang
     -- sudah dipanen — memang begitu isi tabel pohon game).
     local function judge(t, mode)
-        local sampled, shaped, onSeed, pk = 0, 0, 0, nil
+        local samples = {}
         for k, v in pairs(t) do
             local x, y
             if mode == "idx" then
@@ -4499,17 +4499,35 @@ function Auto.findTreesGc()
                 if not a then continue end
                 x, y = tonumber(a), tonumber(b)
             end
-            sampled += 1
-            local ek = pKey(v)
-            if not pk then pk = ek end
-            if ek and ek == pk then shaped += 1 end
-            if seedAt(x, y) then onSeed += 1 end
-            if sampled >= 16 then break end
+            samples[#samples + 1] = { x = x, y = y, v = v }
+            if #samples >= 16 then break end
         end
-        if sampled < 3 or shaped < sampled then return nil end
-        local misses = (sampled >= 8) and (sampled // 4) or 1
-        if onSeed < sampled - misses or onSeed < 2 then return nil end
-        return pk or "p"
+        local n = #samples
+        if n < 3 then return nil end
+        local pk = nil
+        for _, s in ipairs(samples) do
+            local ek = pKey(s.v)
+            if ek then pk = ek break end
+        end
+        if not pk then return nil end
+        local st = workspace:GetServerTimeNow()
+        local shaped, onSeed, onTime = 0, 0, 0
+        for _, s in ipairs(samples) do
+            if pKey(s.v) == pk then shaped += 1 end
+            if seedAt(s.x, s.y) then onSeed += 1 end
+            local tv = (pk == "#") and s.v or rawget(s.v, pk)
+            -- Waktu tanam HARUS masuk akal sebagai waktu server: tidak di masa depan dan
+            -- tidak lebih dari 90 hari yang lalu (patokan yang sama dengan treeShape).
+            -- Tanpa cek ini, tabel mirip yang field angkanya bukan waktu tanam (angka kecil
+            -- / basis lain) bisa lolos: waktu siapnya terhitung jauh di masa lalu, SEMUA
+            -- pohon terbaca "sudah siap" -> Factory memanen pohon yang masih tumbuh.
+            if type(tv) == "number" and tv <= st + 300 and st - tv < 90 * 86400 then onTime += 1 end
+        end
+        if shaped < n then return nil end
+        local misses = (n >= 8) and (n // 4) or 1
+        if onSeed < n - misses or onSeed < 2 then return nil end
+        if onTime < n - misses then return nil end
+        return pk
     end
     for _, t in ipairs(getgc(true)) do
         if type(t) == "table" and t ~= w and getmetatable(t) == nil and rawget(t, "fg") == nil then
@@ -8431,7 +8449,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.6 | Tester",
+    Author = "v5.9.7 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
