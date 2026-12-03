@@ -78,12 +78,12 @@ local WindUI = loadstring(game:HttpGet(
 local State = {
     Running = false,
     Mode = "Place + Break",       -- "Place + Break" | "Break saja" | "Place saja"
-    PlaceMs = 250,                -- jeda setelah tiap place
+    PlaceMs = 160,                -- jeda setelah tiap place
     BreakMs = 220,                -- jeda tiap pukulan (normal 220)
-    AfterBreakMs = 300,           -- jeda setelah block hancur
+    AfterBreakMs = 160,           -- jeda setelah block hancur
     HitsOverride = 0,             -- jumlah pukulan manual (0 = otomatis)
     BreakBackground = true,       -- selalu ikut pecah background (tanpa tombol)
-    MultiTarget = 1,              -- jumlah tile dipukul bergantian (1 = biasa)
+    MultiTarget = 3,              -- jumlah tile dipukul bergantian (1 = biasa)
     SelectedId = nil,
     Offsets = {},                 -- tile yang dipilih di Grid
     CalibX = 0,
@@ -259,8 +259,8 @@ local Farmer = {
     Collect = true,
     UseBlock = false,   -- taruh block kalau tidak ada jalan
     ScaffoldId = nil,
-    HarvestMs = 250,    -- jeda setelah tiap panen
-    PlantMs = 250,      -- jeda setelah tiap tanam
+    HarvestMs = 200,    -- jeda setelah tiap panen
+    PlantMs = 200,      -- jeda setelah tiap tanam
     SeedId = nil,
     Skip = {},
     Harvested = 0,
@@ -8566,7 +8566,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.1 | Tester",
+    Author = "v5.9.9.2 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
