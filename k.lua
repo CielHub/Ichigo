@@ -230,6 +230,7 @@ local Pabrik = {
     Row = {},            -- baris tanam yang sedang dikerjakan
     HarvestRows = {},    -- baris yang habis dipanen di siklus ini, urut sesuai panen
     HarvestRowSet = {},  -- [y] = true: baris sudah tercatat di HarvestRows
+    ZoneRows = 0,        -- Zona Kerja: batas jumlah baris lahan dari baris atas (0 = semua baris); aktif saat WholeWorld mati
 }
 
 local Guard = {
@@ -1196,7 +1197,7 @@ Config.add("Lahan", Land, { "X0", "X1", "Y0" })
 Config.add("Bangun", Build, { "BlockId", "ThenPabrik", "BreakX", "BreakY", "Tiles" })
 Config.add("Vending", Vend, { "Mode", "Point", "Items", "DropX", "DropY" })
 Config.add("Pabrik", Pabrik, {
-    "SeedId", "WholeWorld", "Order", "Tiles", "BreakX", "BreakY",
+    "SeedId", "WholeWorld", "Order", "ZoneRows", "Tiles", "BreakX", "BreakY",
     "Drop", "Keep", "DropAt", "DropWorld", "DropX", "DropY",
 })
 Config.add("Bahasa", I18N, { "Saved", "Ask" })
@@ -5687,15 +5688,16 @@ end
 -- (tanah di celah baris digali Bangun Lahan, tanah di baris lahan dipakai sebagai lahan).
 -- Kedua ujung baris dibuat tangga (lihat landCols).
 -- Hasil disimpan sebentar (dipanggil sangat sering oleh Pabrik / status).
-local function landRows()
+local function landRows(cap)
     local w = Refs.World
     if not w then return {} end
     local x0 = math.clamp(math.floor(math.min(Land.X0, Land.X1)), 0, w.w - 1)
     local x1 = math.clamp(math.floor(math.max(Land.X0, Land.X1)), 0, w.w - 1)
     local y0 = math.max(1, math.floor(Land.Y0))
+    cap = (type(cap) == "number" and cap > 0) and math.floor(cap) or 0 -- Zona Kerja: 0 = tanpa batas
     local c = Land.Cache
     local now = os.clock()
-    if c and c.w == w and c.x0 == x0 and c.x1 == x1 and c.y0 == y0 and now - c.at < 2 then
+    if c and c.w == w and c.x0 == x0 and c.x1 == x1 and c.y0 == y0 and c.cap == cap and now - c.at < 2 then
         return c.rows
     end
     local rows = {}
@@ -5708,7 +5710,7 @@ local function landRows()
         return it ~= nil and it.solid == true and not canBreak(id)
     end
     local y = y0
-    while y <= w.h - 2 and #rows < 40 do
+    while y <= w.h - 2 and #rows < 40 and (cap == 0 or #rows < cap) do
         local hg, hr = 0, 0
         for x = x0, x1 do
             if hard(x, y - 1) then hg += 1 end
@@ -5719,7 +5721,7 @@ local function landRows()
         if hr * 2 > span then break end -- baris ini bedrock: jadi lantai paling bawah
         y += 2
     end
-    Land.Cache = { w = w, x0 = x0, x1 = x1, y0 = y0, at = now, rows = rows }
+    Land.Cache = { w = w, x0 = x0, x1 = x1, y0 = y0, cap = cap, at = now, rows = rows }
     return rows
 end
 
@@ -5754,8 +5756,8 @@ local function landCols(k)
     return cols
 end
 
-local function inLandRect(x, y)
-    local rows = landRows()
+local function inLandRect(x, y, zoned)
+    local rows = landRows(zoned and Pabrik.ZoneRows or nil)
     if #rows == 0 then return false end
     local x0 = math.min(Land.X0, Land.X1)
     local x1 = math.max(Land.X0, Land.X1)
@@ -5774,11 +5776,11 @@ local function landBlockSet()
 end
 
 -- Tile tanam lahan (di atas block yang sudah terpasang): [idx] = true
-local function landPlantSet()
+local function landPlantSet(zoned)
     local set = {}
     local w = Refs.World
     if not w then return set end
-    for k, y in ipairs(landRows()) do
+    for k, y in ipairs(landRows(zoned and Pabrik.ZoneRows or nil)) do
         for _, x in ipairs(landCols(k - 1)) do
             if fgIdAt(x, y) ~= 0 and y - 1 >= 0 then set[(y - 1) * w.w + x] = true end
         end
@@ -5831,13 +5833,13 @@ local function blockOfSeed(seed)
     return nil
 end
 
-local function readyTreeCount(whole, only)
+local function readyTreeCount(whole, only, cap)
     local w = Refs.World
     if not w then return 0 end
     local st = workspace:GetServerTimeNow()
     local x0, x1, y0, y1 = 0, w.w - 1, 0, w.h - 1
     if not whole then
-        local rows = landRows()
+        local rows = landRows(cap)
         if #rows == 0 then return 0 end
         x0 = math.max(0, math.min(Land.X0, Land.X1))
         x1 = math.min(w.w - 1, math.max(Land.X0, Land.X1))
@@ -5893,8 +5895,8 @@ end
 local function pabrikCfg(o, harvest, plant)
     local plantSet, area = nil, nil
     if not o.whole then
-        plantSet = landPlantSet()
-        area = inLandRect
+        plantSet = landPlantSet(true)
+        area = function(x, y) return inLandRect(x, y, true) end
     end
     return {
         run = o.live,
@@ -6200,7 +6202,7 @@ local function pabrikStep(o)
         local r = fieldStep()
         if r == "idle" then
             o.idleAt = os.clock()
-            local n, nxt = readyTreeCount(o.whole)
+            local n, nxt = readyTreeCount(o.whole, nil, Pabrik.ZoneRows)
             if blocks > 0 and n == 0 and not nxt then
                 o.phase = "break" -- flush: pohon habis total, break sisa block seadanya
             elseif blocks == 0 and seeds > 0 and n == 0 and not nxt then
@@ -6218,7 +6220,7 @@ local function pabrikStep(o)
         if o.breakMode == "always" then
             want = blocks > 0
         else -- mode produksi: break hanya untuk dapat seed awal
-            local _, nxt = readyTreeCount(o.whole)
+            local _, nxt = readyTreeCount(o.whole, nil, Pabrik.ZoneRows)
             want = blocks > 0 and seeds < BOOT_SEEDS and nxt == nil
         end
         if want and breakReady() and pabrikBreak(o) then
@@ -6259,7 +6261,7 @@ local function pabrikStep(o)
     end
 
     -- tunggu
-    local n, nxt = readyTreeCount(o.whole)
+    local n, nxt = readyTreeCount(o.whole, nil, Pabrik.ZoneRows)
     if n > 0 and os.clock() - (o.idleAt or 0) > 5 then
         o.phase = "panen"
         return "next"
@@ -8635,7 +8637,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.4 | Tester",
+    Author = "v5.9.9.5 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11327,6 +11329,13 @@ do (function()
             Callback = function(opt) Pabrik.Order = opt end,
         })
     end)
+
+    addNumber(pCtl, {
+        Title = "Baris zona kerja",
+        Desc = "0 = semua baris lahan. Aktif hanya kalau 'Tanam di seluruh world' mati; baris awal zona diatur di tab Lahan (Y baris atas)",
+        Min = 0, Max = 40, Step = 1, Default = Pabrik.ZoneRows,
+        Callback = function(v) Pabrik.ZoneRows = math.floor(v) end,
+    })
 
     safe(function()
         pBreak:Button({
