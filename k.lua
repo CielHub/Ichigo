@@ -228,6 +228,8 @@ local Pabrik = {
     Home = "",
     Zone = nil,          -- tempat drop (tidak ikut di-collect), dipakai semua fitur drop
     Row = {},            -- baris tanam yang sedang dikerjakan
+    HarvestRows = {},    -- baris yang habis dipanen di siklus ini, urut sesuai panen
+    HarvestRowSet = {},  -- [y] = true: baris sudah tercatat di HarvestRows
 }
 
 local Guard = {
@@ -3074,6 +3076,7 @@ local BLOCK_COST = 2
 -- jadi selama itu boleh dimasuki.
 local DropGuard = nil        -- { world = <nama world>, idx = <idx tile> }
 local DropTripActive = false
+local GuardBypass = false    -- true sesaat: zona larangan diabaikan (percobaan terakhir anti-buntu)
 
 local function reachOffsets(R)
     return floor(R), math.ceil(-R + 0.025), floor(R + 0.025)
@@ -3088,7 +3091,7 @@ local function astar(sx, sy, goals, gx, gy, R, useBlock)
     local oC, sC, bC = {}, {}, {}
     -- tile titik drop di world ini tertutup untuk transit (kecuali sedang menuju ke sana)
     local guardIdx = nil
-    if not DropTripActive and Pabrik.DropX >= 0 then
+    if not DropTripActive and not GuardBypass and Pabrik.DropX >= 0 then
         if DropGuard and DropGuard.world == Guard.worldName() then
             guardIdx = DropGuard.idx
         elseif not DropGuard and (Pabrik.DropWorld or "") == "" then
@@ -3691,6 +3694,14 @@ local function travelGroup(sx, sy, group, R, useBlock, skipTbl, failTbl)
     local first = group[1]
     setMoveStatus(("Cari jalan A* ke (%d,%d)"):format(first.x, first.y))
     local path, exhausted, closed = astar(sx, sy, goals, first.x, first.y, R, useBlock)
+    if not path and DropGuard and not DropTripActive then
+        -- Buntu total: bisa jadi tile titik drop adalah satu-satunya penghubung antar
+        -- area. Coba sekali lagi tanpa zona larangan — sesekali menginjak tile itu
+        -- jauh lebih baik daripada karakter diam selamanya.
+        GuardBypass = true
+        path, exhausted, closed = astar(sx, sy, goals, first.x, first.y, R, useBlock)
+        GuardBypass = false
+    end
     if path then
         if #path == 0 then
             for _, t in ipairs(group) do skipTile(skipTbl, t.idx, 20) end
@@ -5038,7 +5049,7 @@ local function farmerWorkInReach(s)
         local id = fgIdAt(t.x, t.y)
         local r = tryBreak(t.x, t.y, false) -- pohon siap: 1 pukulan = panen
         if r == "broke" then
-            FC.onHarvest(id)
+            FC.onHarvest(id, t.x, t.y)
             got += 1
             FC.status("Panen " .. itemName(id) .. " (" .. t.x .. "," .. t.y .. ")")
         else
@@ -5097,7 +5108,9 @@ local function farmerScan(px, py, maxN, filter)
                         local idx = y * W + x
                         if not skipped(FC.skip, idx, now) then
                             if filter and not filter[idx] then
-                                skipTile(FC.skip, idx, 60)
+                                -- di luar saringan jangkauan: cukup dilewati scan ini.
+                                -- JANGAN dihukum skip: hukumannya menular ke scan tanpa
+                                -- saringan dan bisa bikin karakter diam total.
                             elseif rowBest then
                                 if canWorkAt(x, y) then
                                     rowBest[#rowBest + 1] = { x = x, y = y, idx = idx, kind = "harvest" }
@@ -5128,7 +5141,7 @@ local function farmerScan(px, py, maxN, filter)
                 local idx = y * W + x
                 if b ~= 0 and fcPlantOk(idx) and not skipped(FC.skip, idx, now) then
                     if filter and not filter[idx] then
-                        skipTile(FC.skip, idx, 60)
+                        -- sama seperti panen: jangan dihukum skip (lihat atas)
                     else
                         local r = rows[y]
                         if not r then
@@ -5172,7 +5185,7 @@ local function farmerScan(px, py, maxN, filter)
                     t.d = dx * dx + dy * dy
                     all[#all + 1] = t
                 else
-                    skipTile(FC.skip, t.idx, 120)
+                    skipTile(FC.skip, t.idx, FC.plantSkipSec or 120)
                 end
             end
         end
@@ -5182,11 +5195,22 @@ local function farmerScan(px, py, maxN, filter)
         return out, nextReady
     end
 
-    -- tanam rapi: baris yang sedang dikerjakan dulu, lalu baris terdekat
+    -- tanam rapi: baris yang sedang dikerjakan dulu, lalu baris yang habis dipanen
+    -- (FC.harvestRows, urut sesuai panen), lalu baris terdekat. Bolong lama yang
+    -- tidak ada di catatan panen ditanam terakhir sebagai sisa.
     local lock = FC.row and FC.row.y
     local order = {}
     for y in pairs(rows) do order[#order + 1] = y end
-    local function rowKey(y) return (y == lock) and -1 or math.abs(y - py) end
+    local rank = {}
+    if FC.harvestRows then
+        for i, y in ipairs(FC.harvestRows) do rank[y] = i end
+    end
+    local function rowKey(y)
+        if y == lock then return -1 end
+        local r = rank[y]
+        if r then return r end
+        return 1000 + math.abs(y - py)
+    end
     table.sort(order, function(a, b)
         local ka, kb = rowKey(a), rowKey(b)
         if ka ~= kb then return ka < kb end
@@ -5200,7 +5224,7 @@ local function farmerScan(px, py, maxN, filter)
                 if FC.row then FC.row.y = y end
                 return { t }, nextReady
             end
-            skipTile(FC.skip, t.idx, 120)
+            skipTile(FC.skip, t.idx, FC.plantSkipSec or 120)
         end
     end
     if FC.row then FC.row.y = nil end
@@ -5272,7 +5296,13 @@ local function fieldStep()
     local useBlock = scaffoldId() ~= nil
     local sx, sy = startNode(s)
     local px, py = floor(s.x), floor(s.y - 0.475)
-    local targets, nextReady = farmerScan(px, py, 8, reachFilter(sy * w.w + sx, R, useBlock))
+    local filt = reachFilter(sy * w.w + sx, R, useBlock)
+    local targets, nextReady = farmerScan(px, py, 8, filt)
+    if filt and #targets == 0 then
+        -- saringan menelan semua target: buang cache jangkauan, pindai ulang polos
+        Reach = nil
+        targets, nextReady = farmerScan(px, py, 8, nil)
+    end
     if not FC.run() or not alive() then return "wait" end
     if #targets == 0 then return "idle", nextReady end
     targets.los = targets[1].kind == "harvest" -- panen: berdiri di baris pohon (drop terambil)
@@ -5852,6 +5882,14 @@ local BOOT_SEEDS = 10 -- (mode produksi) cukup seed segini untuk mulai tanam
 local CAP = 190       -- batas aman jumlah item (maksimal 200 per item)
 local BREAK_AT = 170  -- fase BREAK dimulai saat block sebanyak ini (biar sekali jalan banyak)
 
+-- Baris yang habis dipanen di siklus ini, urut sesuai panen. Dipakai fase TANAM
+-- supaya tanam mengikuti baris panen, bukan loncat ke baris terdekat.
+-- Dikosongkan saat TANAM selesai dan saat Pabrik dimulai dari nol.
+local function clearHarvestRows()
+    table.clear(Pabrik.HarvestRows)
+    table.clear(Pabrik.HarvestRowSet)
+end
+
 local function pabrikCfg(o, harvest, plant)
     local plantSet, area = nil, nil
     if not o.whole then
@@ -5871,10 +5909,22 @@ local function pabrikCfg(o, harvest, plant)
         exclude = o.exclude,
         row = Pabrik.Row,
         order = Pabrik.Order, -- urutan panen per baris (khusus Pabrik; Farmer tidak mengisi ini)
-        plantAll = true,      -- tanam cepat: isi semua tile kosong terjangkau, tanpa kunci baris
+        -- v5.9.9.3 "Ikuti Baris Panen": plantAll dimatikan — tanam rapi per baris
+        -- mengikuti catatan baris panen (harvestRows), bukan isi semua tile terdekat.
+        plantAll = false,
+        harvestRows = Pabrik.HarvestRows,
+        -- hukuman lewati khusus tanam Pabrik: 120 dtk -> 5 dtk, supaya kegagalan
+        -- sesaat (posisi, cache jangkauan) tidak jadi bolong dua menit.
+        plantSkipSec = 5,
         collect = true,
         status = function(t) Pabrik.Status = t end,
-        onHarvest = function() Pabrik.Harvested += 1 end,
+        onHarvest = function(_, _, y)
+            Pabrik.Harvested += 1
+            if y and not Pabrik.HarvestRowSet[y] then
+                Pabrik.HarvestRowSet[y] = true
+                Pabrik.HarvestRows[#Pabrik.HarvestRows + 1] = y
+            end
+        end,
         onPlant = function() Pabrik.Planted += 1 end,
     }
 end
@@ -6182,10 +6232,28 @@ local function pabrikStep(o)
 
     if o.phase == "tanam" then
         if seeds > 0 then
+            -- jeda antar sapuan ulang: tunggu sampai waktunya sebelum scan lagi
+            if o.plantSweepAt and os.clock() < o.plantSweepAt then return "wait" end
+            o.plantSweepAt = nil
             FC = pabrikCfg(o, false, true)
             local r = fieldStep()
-            if r ~= "idle" then return r end
+            if r ~= "idle" then
+                o.plantSweep = 0 -- ada kemajuan: hitungan sapuan ulang mulai dari nol lagi
+                return r
+            end
+            -- idle: scan tidak menemukan target — bisa jadi sisa bolong masih kena
+            -- lewati sesaat (sekarang cuma ±5 dtk). Sapu ulang 2x dengan jeda 3 dtk
+            -- sebelum fase TANAM dinyatakan selesai.
+            o.plantSweep = (o.plantSweep or 0) + 1
+            if o.plantSweep < 3 then
+                o.plantSweepAt = os.clock() + 3
+                Pabrik.Status = ("Tanam: sapuan ulang %d/3, cek sisa bolong..."):format(o.plantSweep)
+                return "wait"
+            end
         end
+        o.plantSweep = 0
+        o.plantSweepAt = nil
+        clearHarvestRows()
         o.phase = "tunggu"
         return "next"
     end
@@ -6312,6 +6380,7 @@ function Pabrik.start()
     Pabrik.Home = Guard.worldName()
     table.clear(Pabrik.Skip)
     table.clear(Pabrik.Row)
+    clearHarvestRows()
     table.clear(BadEdge)
     Pabrik.DropOffUntil, Pabrik.BreakFailUntil = 0, 0
     Pabrik.Running = true
@@ -8566,7 +8635,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.2 | Tester",
+    Author = "v5.9.9.4 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
