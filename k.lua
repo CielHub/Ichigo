@@ -215,8 +215,10 @@ local Pabrik = {
     BreakX = -1, BreakY = -1,
     BreakSec = 60,       -- lama 1 sesi break sebelum cek pohon lagi
     Drop = true,
-    Keep = 50,           -- seed yang disisakan untuk ditanam lagi
-    DropAt = 200,        -- drop kalau seed sudah sebanyak ini
+    Keep = 50,           -- (lama, tak dipakai lagi) seed yang disisakan untuk ditanam lagi
+    DropAt = 200,        -- (lama, tak dipakai lagi) drop kalau seed sudah sebanyak ini
+    DropLimit = 190,     -- OTOMATIS (bukan setting): sisa tanam disimpan di tas; >= ini baru di-drop
+    DropKeep = 50,       -- OTOMATIS: sisa yang tetap disimpan di tas sesudah drop otomatis
     DropWorld = "",      -- "" = world ini | "WORLD" | "WORLD:ID"
     DropX = -1, DropY = -1,
     DropTileX = -1, DropTileY = -1, -- tile jatuhnya drop (item harus mendarat di tile ini; -1 = cara lama)
@@ -274,6 +276,8 @@ local Farmer = {
     Drop = false,       -- inventori hampir penuh -> drop hasil panen ke titik drop
     DropAt = 190,       -- drop kalau item hasil panen sudah sebanyak ini
     Keep = 50,          -- seed tanam yang disisakan
+    StockX = -1, StockY = -1, -- titik stok seed: seed di tas habis -> ambil seed tergeletak di sini
+    StockRetryAt = 0,
     Dropped = 0,
     Got = {},           -- seed pohon yang pernah dipanen (untuk cari item hasil panen)
     Row = {},           -- baris tanam yang sedang dikerjakan (tanam rapi per baris)
@@ -636,6 +640,12 @@ I18N.EN = {
     ["Untuk ditanam lagi"] = "For replanting",
     ["Drop kalau seed sudah"] = "Drop when seeds reach",
     ["Sisa sesudah tanam; contoh 190 & sisakan 50 = drop 140"] = "Leftover after planting; example 190 & keep 50 = drop 140",
+    ["Drop otomatis"] = "Automatic drop",
+    ["Sisa seed sesudah tanam disimpan di tas; kalau sisa mencapai 190, di-drop ke titik drop sisakan 50"] = "Leftover seeds after planting are kept in the bag; once they reach 190 they are dropped at the drop point, keeping 50",
+    ["Pakai posisi sekarang sebagai titik stok seed"] = "Use current position as seed stock point",
+    ["Berdiri di tempat stok seed (seed tergeletak), lalu tekan"] = "Stand at the seed stock (seeds lying on the ground), then press",
+    ["Hapus titik stok seed"] = "Clear seed stock point",
+    ["Stok seed"] = "Seed stock",
     ["World drop"] = "Drop world",
     ["Kosong = world ini | WORLD | WORLD:ID (masuk lewat pintu ID)"] = "Empty = this world | WORLD | WORLD:ID (enter via door ID)",
     ["Pakai posisi sekarang untuk drop"] = "Use current position for dropping",
@@ -1187,6 +1197,7 @@ Config.add("Farm", State, {
 Config.add("Clear", Clear, { "UseBlock", "ScaffoldId", "Collect", "Sweep" })
 Config.add("Farmer", Farmer, {
     "Harvest", "Plant", "Collect", "UseBlock", "ScaffoldId", "HarvestMs", "PlantMs", "SeedId",
+    "StockX", "StockY",
 })
 -- update 1084: game memberi jeda minimal antar aksi (place ~0.135 dtk, pukul ~0.19 dtk)
 State.PlaceMs = math.max(State.PlaceMs, 140)
@@ -5251,8 +5262,9 @@ local function updateFarmerStatus()
         .. "\nSeed    : " .. (seed and (itemName(seed) .. " x" .. invCount(seed)) or "-")
         .. "\nPohon   : " .. (Refs.Trees and "terbaca" or "TIDAK terbaca (harvest mati)")
         .. "\nPijakan : " .. blockText(Farmer.UseBlock, Farmer.ScaffoldId)
+        .. "\nStok    : " .. (Farmer.StockX >= 0 and (("(" .. Farmer.StockX .. "," .. Farmer.StockY .. ")")) or "belum diatur")
         .. "\nDrop    : " .. ((Pabrik.pointSet and Pabrik.pointSet()) and ("otomatis saat >= " .. Farmer.DropAt
-            .. " | di-drop " .. Farmer.Dropped) or "titik drop belum diatur")
+            .. " (seed cuma pas idle) | di-drop " .. Farmer.Dropped) or "titik drop belum diatur")
         .. "\nAksi    : " .. Farmer.Status
     if txt == lastFarmerText then return end
     lastFarmerText = txt
@@ -5317,17 +5329,22 @@ local function fieldStep()
     return "move"
 end
 
--- Item hasil panen yang sudah hampir penuh: seed pohon & block-nya
-function Farmer.dropList()
+-- Item hasil panen yang sudah hampir penuh: seed pohon & block-nya.
+-- mode: "seed" | "block" | nil (semua). v5.9.9.10: seed & block dipisah jadwalnya —
+-- block boleh di-drop kapan saja, seed cuma pas Farmer idle (lihat farmerLoop).
+function Farmer.dropList(mode)
     local out = {}
     for sid in pairs(Farmer.Got) do
         for _, id in ipairs({ sid, sid - 1 }) do
             local it = ItemDB[id]
             if it and (id == sid or it.kind ~= "seed") then
-                local n = invCount(id)
-                local keep = (id == Farmer.SeedId) and Farmer.Keep or 0
-                if n >= Farmer.DropAt and n > keep then
-                    out[#out + 1] = { id = id, n = n - keep }
+                local isSeedItem = (id == sid)
+                if not mode or (mode == "seed" and isSeedItem) or (mode == "block" and not isSeedItem) then
+                    local n = invCount(id)
+                    local keep = (id == Farmer.SeedId) and Farmer.Keep or 0
+                    if n >= Farmer.DropAt and n > keep then
+                        out[#out + 1] = { id = id, n = n - keep }
+                    end
                 end
             end
         end
@@ -5349,11 +5366,13 @@ local function farmerLoop()
             task.wait(0.5)
             continue
         end
-        -- inventori hampir penuh -> drop hasil panen ke titik drop
+        -- BLOCK hasil panen hampir penuh -> drop ke titik drop (kapan saja boleh:
+        -- block bukan bahan tanam). SEED tidak di-drop di sini — seed cuma di-drop
+        -- pas idle (di bawah), supaya stok tanam tidak kecolong sebelum ditanam.
         if Pabrik.pointSet and Pabrik.pointSet() and Auto.dropTrip and os.clock() >= (Farmer.DropOffUntil or 0)
             and os.clock() - (Farmer.DropCheck or 0) > 2 then
             Farmer.DropCheck = os.clock()
-            local items = Farmer.dropList()
+            local items = Farmer.dropList("block")
             if #items > 0 then
                 releaseInput()
                 local ok, why = Auto.dropTrip(items, function() return Farmer.Running and alive() end,
@@ -5372,6 +5391,37 @@ local function farmerLoop()
             Farmer.Status = "Menunggu karakter / world..."
         end
         if r == "idle" then
+            -- STOK SEED (v5.9.9.10): seed di tas habis padahal Auto Plant nyala ->
+            -- samperin titik stok, pungut seed tergeletak di sana, lanjut tanam.
+            -- Stok kosong / tidak terambil -> coba lagi 20 detik lagi.
+            if Farmer.Plant and Farmer.SeedId and seedCount() <= 0 and Farmer.StockX >= 0
+                and Auto.stockTrip and os.clock() >= (Farmer.StockRetryAt or 0) then
+                releaseInput()
+                Auto.stockTrip(Farmer.SeedId, Farmer.StockX, Farmer.StockY,
+                    function() return Farmer.Running and alive() end,
+                    function(t) Farmer.Status = t end)
+                if seedCount() > 0 then continue end
+                Farmer.StockRetryAt = os.clock() + 20
+            end
+            -- DROP SEED cuma pas idle: selama masih ada pohon siap / tile tanam,
+            -- seed tidak disentuh — berapapun seed di tas ditanam semua dulu.
+            if Pabrik.pointSet and Pabrik.pointSet() and Auto.dropTrip and os.clock() >= (Farmer.DropOffUntil or 0)
+                and os.clock() - (Farmer.DropCheck or 0) > 2 then
+                Farmer.DropCheck = os.clock()
+                local items = Farmer.dropList("seed")
+                if #items > 0 then
+                    releaseInput()
+                    local ok, why = Auto.dropTrip(items, function() return Farmer.Running and alive() end,
+                        function(t) Farmer.Status = t end)
+                    for _, it in ipairs(items) do Farmer.Dropped += it.got or 0 end
+                    if why == "home" then
+                        stopFarmer("Gagal pulang ke world farmer")
+                        break
+                    end
+                    if not ok then Farmer.DropOffUntil = os.clock() + ((why == "nopoint") and 60 or 120) end
+                    continue
+                end
+            end
             local parts = {}
             if Farmer.Harvest then
                 parts[#parts + 1] = nextReady and ("pohon siap ±" .. math.ceil(nextReady) .. " dtk") or "tidak ada pohon"
@@ -5899,10 +5949,11 @@ end
 --   TANAM : tanam semua seed (hasil panen + hasil break) ke tile lahan yang kosong,
 --           mode cepat: semua tile kosong terjangkau diisi per pemberhentian.
 --   TUNGGU: tunggu pohon siap, lalu kembali ke PANEN
---   DROP  : v5.9.9.9 (opsi B) — drop cuma jalan di AKHIR fase TANAM, dari sisa
---           seed yang memang tidak muat ditanam (sisa >= DropAt, dibuang sampai
---           sisa Keep). Satu-satunya drop di luar itu: DARURAT saat seed mentok
---           200 di tengah panen. Seed hasil break selalu ditanam dulu.
+--   DROP  : drop cuma jalan di AKHIR fase TANAM, dari sisa seed yang memang
+--           tidak muat ditanam. Sisa di bawah DropLimit (190, OTOMATIS — bukan
+--           setting) DISIMPAN buat siklus berikutnya; >= DropLimit baru dibuang
+--           sampai sisa DropKeep (50). Satu-satunya drop di luar itu: DARURAT
+--           saat seed mentok 200 di tengah panen. Seed hasil break selalu ditanam dulu.
 -- Inventori maksimal 200 per item, jadi semua fase dijaga supaya tidak penuh.
 -- Drop yang jatuh di tempat drop tidak di-collect lagi.
 local BOOT_SEEDS = 10 -- (mode produksi) cukup seed segini untuk mulai tanam
@@ -6201,6 +6252,22 @@ local function dropTrip(items, live, say)
 end
 Auto.dropTrip = dropTrip
 
+-- Perjalanan ambil stok seed (Farmer): jalan ke titik stok, pungut seed yang
+-- tergeletak di sekitar titik itu pakai sentuhan badan (Drops.touchAll), lalu
+-- selesai — perjalanan balik ke lahan ditangani langkah Farmer berikutnya.
+-- Stok dianggap menumpuk di baris titik itu (±3 tile) & baris di atasnya.
+Auto.stockTrip = function(seedId, tx, ty, live, say)
+    say = say or function() end
+    say(("Ambil seed di titik stok (%d,%d)"):format(tx, ty))
+    if not walkTo(tx, ty, 60) then return false end
+    if not live() then return false end
+    local tiles = {}
+    for dx = -3, 3 do tiles[#tiles + 1] = { x = tx + dx, y = ty } end
+    for dx = -1, 1 do tiles[#tiles + 1] = { x = tx + dx, y = ty - 1 } end
+    if Drops.touchAll then Drops.touchAll(tiles, tx, ty) end
+    return invCount(seedId) > 0
+end
+
 -- Titik drop sudah diatur? (posisi, WORLD:ID, atau world lain)
 function Pabrik.pointSet()
     if Pabrik.DropTileX >= 0 then return true end
@@ -6269,13 +6336,14 @@ local function pabrikStep(o)
     local seeds, blocks = invCount(o.seed), invCount(o.block)
     o.phase = o.phase or "panen"
     Pabrik.Phase = PHASE_NAME[o.phase]
-    -- DROP DARURAT saja di sini (v5.9.9.9, opsi B): seed mentok 200 pas panen ->
-    -- buang ke titik drop sampai sisa Keep, supaya seed panen berikutnya tidak kebuang game.
-    -- Drop normal TIDAK di sini lagi — dipindah ke akhir fase TANAM (sisa yang
-    -- memang tidak muat ditanam), supaya seed hasil break selalu ditanam dulu.
-    if o.drop and Pabrik.Drop and seeds >= 200 and seeds > Pabrik.Keep
+    -- DROP DARURAT saja di sini: seed mentok 200 pas panen -> buang ke titik drop
+    -- sampai sisa DropKeep, supaya seed panen berikutnya tidak kebuang game.
+    -- Drop normal TIDAK di sini — adanya di akhir fase TANAM (sisa yang memang
+    -- tidak muat ditanam), supaya seed hasil break selalu ditanam dulu.
+    -- Ambang & sisa drop OTOMATIS (DropLimit/DropKeep), bukan setting user (v5.9.9.10).
+    if o.drop and Pabrik.Drop and seeds >= 200 and seeds > Pabrik.DropKeep
         and os.clock() >= (Pabrik.DropOffUntil or 0) then
-        pabrikDrop(o.seed, seeds - Pabrik.Keep, o.live)
+        pabrikDrop(o.seed, seeds - Pabrik.DropKeep, o.live)
         return "drop"
     end
 
@@ -6347,13 +6415,14 @@ local function pabrikStep(o)
         o.plantSweepAt = nil
         clearHarvestRows()
         o.phase = "tunggu"
-        -- DROP SISA TANAM (v5.9.9.9, opsi B): tanam sudah mentok (tidak ada tile
-        -- kosong lagi), jadi seed yang tersisa di tas adalah lebihan beneran.
-        -- Kalau sisa >= DropAt, drop ke titik drop (sisakan Keep) sebelum TUNGGU.
+        -- DROP SISA TANAM: tanam sudah mentok (tidak ada tile kosong lagi), jadi
+        -- seed yang tersisa di tas adalah lebihan beneran. Sisa DISIMPAN terus
+        -- (ikut siklus berikutnya) — cuma kalau sisa >= DropLimit (otomatis 190)
+        -- baru di-drop ke titik drop, sisakan DropKeep. Di bawah itu: tidak drop.
         if o.drop and Pabrik.Drop and os.clock() >= (Pabrik.DropOffUntil or 0) then
             local left = invCount(o.seed)
-            if left >= Pabrik.DropAt and left > Pabrik.Keep then
-                pabrikDrop(o.seed, left - Pabrik.Keep, o.live)
+            if left >= Pabrik.DropLimit and left > Pabrik.DropKeep then
+                pabrikDrop(o.seed, left - Pabrik.DropKeep, o.live)
                 return "drop"
             end
         end
@@ -8751,7 +8820,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.9 | Tester",
+    Author = "v5.9.9.10 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -8989,6 +9058,7 @@ Box.FarmerCtl = box(FarmerTab, "Kontrol", true)
 Box.FarmerSeed = box(FarmerTab, "Seed", true)
 Box.FarmerSpeed = box(FarmerTab, "Kecepatan", false)
 Box.FarmerBlock = box(FarmerTab, "Block pijakan", false)
+Box.FarmerStock = box(FarmerTab, "Stok seed", false)
 
 safe(function()
     UI.FarmerToggle = Box.FarmerCtl:Toggle({
@@ -9088,6 +9158,32 @@ safe(function()
                 Farmer.ScaffoldId = id
                 Auto.resetReach()
             end
+        end,
+    })
+end)
+
+safe(function()
+    Box.FarmerStock:Button({
+        Title = "Pakai posisi sekarang sebagai titik stok seed",
+        Desc = "Berdiri di tempat stok seed (seed tergeletak), lalu tekan",
+        Callback = function()
+            local x, y = Auto.here()
+            if not x then
+                notify("Farmer", "Kamu belum masuk world", 3)
+                return
+            end
+            Farmer.StockX, Farmer.StockY = x, y
+            notify("Farmer", ("Titik stok seed (%d,%d)"):format(x, y), 3)
+        end,
+    })
+end)
+
+safe(function()
+    Box.FarmerStock:Button({
+        Title = "Hapus titik stok seed",
+        Callback = function()
+            Farmer.StockX, Farmer.StockY = -1, -1
+            notify("Farmer", "Titik stok seed dihapus", 3)
         end,
     })
 end)
@@ -11494,19 +11590,12 @@ do (function()
         })
     end)
 
-    addNumber(pDrop, {
-        Title = "Sisakan seed",
-        Desc = "Untuk ditanam lagi",
-        Min = 0, Max = 199, Step = 1, Default = Pabrik.Keep,
-        Callback = function(v) Pabrik.Keep = math.floor(v) end,
-    })
-
-    addNumber(pDrop, {
-        Title = "Drop kalau seed sudah",
-        Desc = "Sisa sesudah tanam; contoh 190 & sisakan 50 = drop 140",
-        Min = 2, Max = 200, Step = 1, Default = Pabrik.DropAt,
-        Callback = function(v) Pabrik.DropAt = math.floor(v) end,
-    })
+    safe(function()
+        pDrop:Paragraph({
+            Title = "Drop otomatis",
+            Desc = "Sisa seed sesudah tanam disimpan di tas; kalau sisa mencapai 190, di-drop ke titik drop sisakan 50",
+        })
+    end)
 
     local function countKeys(t)
         local n = 0
@@ -11526,7 +11615,7 @@ do (function()
                     block and itemName(block) or "-", block and invCount(block) or 0),
                 ("Break  : %s | tile %d"):format(Pabrik.BreakX >= 0 and ("(" .. Pabrik.BreakX .. "," .. Pabrik.BreakY .. ")")
                     or "belum diatur", countKeys(Pabrik.Tiles)),
-                ("Drop   : %s | sisakan %d, drop sisa tanam >= %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.Keep, Pabrik.DropAt),
+                ("Drop   : %s | otomatis: drop sisa tanam >= %d, sisakan %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.DropLimit, Pabrik.DropKeep),
                 ("Hasil  : panen %d | tanam %d | di-drop %d"):format(Pabrik.Harvested, Pabrik.Planted, Pabrik.Dropped),
                 (Pabrik.ZoneCount or 1) > 1 and (function()
                     local total = #Auto.landRows()
