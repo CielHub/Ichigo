@@ -646,6 +646,8 @@ I18N.EN = {
     ["Berdiri di tempat stok seed (seed tergeletak), lalu tekan"] = "Stand at the seed stock (seeds lying on the ground), then press",
     ["Hapus titik stok seed"] = "Clear seed stock point",
     ["Stok seed"] = "Seed stock",
+    ["Urutan panen: otomatis"] = "Harvest order: automatic",
+    ["Baris pohon siap yang paling dekat diselesaikan dulu, disapu dari ujung terdekat"] = "The nearest row of ripe trees is finished first, swept from the nearer end",
     ["World drop"] = "Drop world",
     ["Kosong = world ini | WORLD | WORLD:ID (masuk lewat pintu ID)"] = "Empty = this world | WORLD | WORLD:ID (enter via door ID)",
     ["Pakai posisi sekarang untuk drop"] = "Use current position for dropping",
@@ -5055,6 +5057,13 @@ local function farmerWorkInReach(s)
             if a.y ~= b.y then return a.y < b.y end
             return a.x < b.x
         end
+    elseif FC.order == "Otomatis" then
+        -- dalam satu pemberhentian: baris tempat berdiri dulu, lalu kiri -> kanan
+        hsort = function(a, b)
+            local da, db = math.abs(a.y - by), math.abs(b.y - by)
+            if da ~= db then return da < db end
+            return a.x < b.x
+        end
     end
     table.sort(harvest, hsort)
     table.sort(plant, byX)
@@ -5108,7 +5117,7 @@ local function farmerScan(px, py, maxN, filter)
     local best = {}
     -- mode urutan baris (FC.order, khusus Pabrik): kandidat panen dikumpulkan semua,
     -- diurutkan per baris sesudah pindai (bukan berdasarkan jarak)
-    local rowBest = (FC.order == "Bawah dulu" or FC.order == "Atas dulu") and {} or nil
+    local rowBest = (FC.order == "Bawah dulu" or FC.order == "Atas dulu" or FC.order == "Otomatis") and {} or nil
     local now = os.clock()
     local st = workspace:GetServerTimeNow()
     local nextReady = nil
@@ -5179,15 +5188,50 @@ local function farmerScan(px, py, maxN, filter)
         end
     end
     if rowBest and #rowBest > 0 then
-        local bawah = FC.order == "Bawah dulu"
-        table.sort(rowBest, function(a, b)
-            if a.y ~= b.y then
-                if bawah then return a.y > b.y end
-                return a.y < b.y
+        if FC.order == "Otomatis" then
+            -- OTOMATIS (v5.9.9.11): selesaikan SATU baris dulu. Baris target = baris
+            -- berisi pohon siap yang paling dekat dari karakter (seri -> yang isi
+            -- pohon siapnya lebih banyak). Target cuma dari baris itu, disapu dari
+            -- ujung yang lebih dekat dari posisi karakter. Selama baris itu belum
+            -- habis, scan tidak pernah memberi target baris lain.
+            local rowsMap = {}
+            for _, t in ipairs(rowBest) do
+                local r = rowsMap[t.y]
+                if not r then
+                    r = {}
+                    rowsMap[t.y] = r
+                end
+                r[#r + 1] = t
             end
-            return a.x < b.x
-        end)
-        for i = 1, math.min(maxN, #rowBest) do best[i] = rowBest[i] end
+            local bestY, bestKey = nil, nil
+            for y, list in pairs(rowsMap) do
+                local key = math.abs(y - py) * 1000 - #list
+                if not bestKey or key < bestKey then bestKey, bestY = key, y end
+            end
+            local list = rowsMap[bestY]
+            local minX, maxX = math.huge, -math.huge
+            for _, t in ipairs(list) do
+                if t.x < minX then minX = t.x end
+                if t.x > maxX then maxX = t.x end
+            end
+            local asc = px <= (minX + maxX) / 2
+            table.sort(list, function(a, b)
+                if a.x == b.x then return false end
+                if asc then return a.x < b.x end
+                return a.x > b.x
+            end)
+            for i = 1, math.min(maxN, #list) do best[i] = list[i] end
+        else
+            local bawah = FC.order == "Bawah dulu"
+            table.sort(rowBest, function(a, b)
+                if a.y ~= b.y then
+                    if bawah then return a.y > b.y end
+                    return a.y < b.y
+                end
+                return a.x < b.x
+            end)
+            for i = 1, math.min(maxN, #rowBest) do best[i] = rowBest[i] end
+        end
     end
     if #best > 0 or not doPlant then return best, nextReady end
 
@@ -5986,7 +6030,7 @@ local function pabrikCfg(o, harvest, plant)
         plantSet = plantSet,
         exclude = o.exclude,
         row = Pabrik.Row,
-        order = Pabrik.Order, -- urutan panen per baris (khusus Pabrik; Farmer tidak mengisi ini)
+        order = "Otomatis", -- urutan panen OTOMATIS (v5.9.9.11): baris terdekat diselesaikan dulu (khusus Pabrik; Farmer tidak mengisi ini)
         -- v5.9.9.3 "Ikuti Baris Panen": plantAll dimatikan — tanam rapi per baris
         -- mengikuti catatan baris panen (harvestRows), bukan isi semua tile terdekat.
         plantAll = false,
@@ -8820,7 +8864,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.10 | Tester",
+    Author = "v5.9.9.11 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11531,12 +11575,9 @@ do (function()
     end)
 
     safe(function()
-        pCtl:Dropdown({
-            Title = "Urutan panen",
-            Desc = "Bawah / Atas dulu = sapu per baris; Terdekat = yang paling dekat dari karakter",
-            Values = { "Terdekat", "Bawah dulu", "Atas dulu" },
-            Value = Pabrik.Order,
-            Callback = function(opt) Pabrik.Order = opt end,
+        pCtl:Paragraph({
+            Title = "Urutan panen: otomatis",
+            Desc = "Baris pohon siap yang paling dekat diselesaikan dulu, disapu dari ujung terdekat",
         })
     end)
 
