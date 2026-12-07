@@ -635,7 +635,7 @@ I18N.EN = {
     ["Sisakan seed"] = "Seeds to keep",
     ["Untuk ditanam lagi"] = "For replanting",
     ["Drop kalau seed sudah"] = "Drop when seeds reach",
-    ["Contoh 200 & sisakan 50 = drop 150"] = "Example 200 & keep 50 = drop 150",
+    ["Sisa sesudah tanam; contoh 190 & sisakan 50 = drop 140"] = "Leftover after planting; example 190 & keep 50 = drop 140",
     ["World drop"] = "Drop world",
     ["Kosong = world ini | WORLD | WORLD:ID (masuk lewat pintu ID)"] = "Empty = this world | WORLD | WORLD:ID (enter via door ID)",
     ["Pakai posisi sekarang untuk drop"] = "Use current position for dropping",
@@ -5899,7 +5899,10 @@ end
 --   TANAM : tanam semua seed (hasil panen + hasil break) ke tile lahan yang kosong,
 --           mode cepat: semua tile kosong terjangkau diisi per pemberhentian.
 --   TUNGGU: tunggu pohon siap, lalu kembali ke PANEN
---   Kapan saja seed >= batas drop -> pergi drop (seed - sisakan), lalu pulang.
+--   DROP  : v5.9.9.9 (opsi B) — drop cuma jalan di AKHIR fase TANAM, dari sisa
+--           seed yang memang tidak muat ditanam (sisa >= DropAt, dibuang sampai
+--           sisa Keep). Satu-satunya drop di luar itu: DARURAT saat seed mentok
+--           200 di tengah panen. Seed hasil break selalu ditanam dulu.
 -- Inventori maksimal 200 per item, jadi semua fase dijaga supaya tidak penuh.
 -- Drop yang jatuh di tempat drop tidak di-collect lagi.
 local BOOT_SEEDS = 10 -- (mode produksi) cukup seed segini untuk mulai tanam
@@ -5983,9 +5986,10 @@ local function pabrikBreak(o)
             local sd = invCount(o.seed)
             local acts = State.Placed + State.Broken
             if acts ~= lastActs then lastActs, lastActAt = acts, os.clock() end
-            -- break terus sampai block habis (tanpa batas waktu sesi)
+            -- break terus sampai block habis (tanpa batas waktu sesi).
+            -- v5.9.9.9: sesi TIDAK berhenti di DropAt lagi — berhenti di CAP (190) saja,
+            -- abis itu langsung TANAM; drop sisa dicek sesudah tanam selesai.
             if not o.live() or sd >= CAP
-                or (o.drop and Pabrik.Drop and sd >= Pabrik.DropAt)
                 or (o.breakMode ~= "always" and sd >= BOOT_SEEDS)
                 or os.clock() - lastActAt > 8 then -- 8 detik tidak ada place / pukul: jangan diam di sini
                 State.Running = false
@@ -6265,8 +6269,11 @@ local function pabrikStep(o)
     local seeds, blocks = invCount(o.seed), invCount(o.block)
     o.phase = o.phase or "panen"
     Pabrik.Phase = PHASE_NAME[o.phase]
-    -- drop seed lebihan (kapan saja)
-    if o.drop and Pabrik.Drop and seeds >= Pabrik.DropAt and seeds > Pabrik.Keep
+    -- DROP DARURAT saja di sini (v5.9.9.9, opsi B): seed mentok 200 pas panen ->
+    -- buang ke titik drop sampai sisa Keep, supaya seed panen berikutnya tidak kebuang game.
+    -- Drop normal TIDAK di sini lagi — dipindah ke akhir fase TANAM (sisa yang
+    -- memang tidak muat ditanam), supaya seed hasil break selalu ditanam dulu.
+    if o.drop and Pabrik.Drop and seeds >= 200 and seeds > Pabrik.Keep
         and os.clock() >= (Pabrik.DropOffUntil or 0) then
         pabrikDrop(o.seed, seeds - Pabrik.Keep, o.live)
         return "drop"
@@ -6340,6 +6347,16 @@ local function pabrikStep(o)
         o.plantSweepAt = nil
         clearHarvestRows()
         o.phase = "tunggu"
+        -- DROP SISA TANAM (v5.9.9.9, opsi B): tanam sudah mentok (tidak ada tile
+        -- kosong lagi), jadi seed yang tersisa di tas adalah lebihan beneran.
+        -- Kalau sisa >= DropAt, drop ke titik drop (sisakan Keep) sebelum TUNGGU.
+        if o.drop and Pabrik.Drop and os.clock() >= (Pabrik.DropOffUntil or 0) then
+            local left = invCount(o.seed)
+            if left >= Pabrik.DropAt and left > Pabrik.Keep then
+                pabrikDrop(o.seed, left - Pabrik.Keep, o.live)
+                return "drop"
+            end
+        end
         return "next"
     end
 
@@ -8734,7 +8751,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.8 | Tester",
+    Author = "v5.9.9.9 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11486,7 +11503,7 @@ do (function()
 
     addNumber(pDrop, {
         Title = "Drop kalau seed sudah",
-        Desc = "Contoh 200 & sisakan 50 = drop 150",
+        Desc = "Sisa sesudah tanam; contoh 190 & sisakan 50 = drop 140",
         Min = 2, Max = 200, Step = 1, Default = Pabrik.DropAt,
         Callback = function(v) Pabrik.DropAt = math.floor(v) end,
     })
@@ -11509,7 +11526,7 @@ do (function()
                     block and itemName(block) or "-", block and invCount(block) or 0),
                 ("Break  : %s | tile %d"):format(Pabrik.BreakX >= 0 and ("(" .. Pabrik.BreakX .. "," .. Pabrik.BreakY .. ")")
                     or "belum diatur", countKeys(Pabrik.Tiles)),
-                ("Drop   : %s | sisakan %d, drop saat >= %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.Keep, Pabrik.DropAt),
+                ("Drop   : %s | sisakan %d, drop sisa tanam >= %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.Keep, Pabrik.DropAt),
                 ("Hasil  : panen %d | tanam %d | di-drop %d"):format(Pabrik.Harvested, Pabrik.Planted, Pabrik.Dropped),
                 (Pabrik.ZoneCount or 1) > 1 and (function()
                     local total = #Auto.landRows()
