@@ -6092,28 +6092,45 @@ local function dropTrip(items, live, say)
         local okw, err = goWorld(name, door)
         if not okw then ok, why = false, "gagal masuk " .. name .. " (" .. tostring(err) .. ")" end
     end
-    -- Mode tile jatuhnya: berdiri 1 tile di samping tile target, hadap ke arahnya,
-    -- supaya item selalu mendarat di tile yang sama (bukan ngikutin arah datang).
+    -- POSISI KARAKTER dan TARGET DROP benar-benar terpisah:
+    -- karakter berdiri di DropX/DropY (posisi yang diatur user); tile target (display block)
+    -- TIDAK PERNAH diinjak/dituju — target cuma menentukan arah hadap pas drop.
     local tileMode, tileFace = false, 1
-    if ok and live() and Pabrik.DropTileX >= 0 then
-        for _, cand in ipairs({ { Pabrik.DropTileX - 1, Pabrik.DropTileY, 1 }, { Pabrik.DropTileX + 1, Pabrik.DropTileY, -1 } }) do
-            if not live() then break end
-            if openAt(cand[1], cand[2]) and realSupport(cand[1], cand[2]) then
-                say(("Jalan ke samping tile drop (%d,%d)"):format(cand[1], cand[2]))
-                if walkTo(cand[1], cand[2], 60) then
-                    tileMode, tileFace = true, cand[3]
-                    break
-                end
-            end
-        end
-        if not tileMode then say("Tile jatuhnya drop tidak terjangkau, pakai posisi drop biasa") end
-    end
-    if ok and live() and not tileMode and Pabrik.DropX >= 0 then
+    if ok and live() and Pabrik.DropX >= 0 then
         say(("Jalan ke posisi drop (%d,%d)"):format(Pabrik.DropX, Pabrik.DropY))
         if not walkTo(Pabrik.DropX, Pabrik.DropY, 60) then ok, why = false, "tidak bisa jalan ke posisi drop" end
     end
+    if ok and live() and Pabrik.DropTileX >= 0 and Pabrik.DropX < 0 then
+        -- posisi karakter belum diatur: turunkan dari target — berdiri di KANAN target
+        -- (hadap kiri, seperti contoh), cadangan di kiri target. Target tetap tidak diinjak.
+        for _, cand in ipairs({ { Pabrik.DropTileX + 1, Pabrik.DropTileY }, { Pabrik.DropTileX - 1, Pabrik.DropTileY } }) do
+            if not live() then break end
+            if openAt(cand[1], cand[2]) and realSupport(cand[1], cand[2]) then
+                say(("Jalan ke samping tile drop (%d,%d)"):format(cand[1], cand[2]))
+                if walkTo(cand[1], cand[2], 60) then break end
+            end
+        end
+    end
     if ok and live() then
         local s = playerState()
+        if s and Pabrik.DropTileX >= 0 then
+            -- tentukan hadap dari posisi berdiri SEBENARNYA ke tile target
+            local sx, sy = startNode(s)
+            if sx == Pabrik.DropTileX and sy == Pabrik.DropTileY then
+                -- keselamatan: karakter malah berdiri DI tile target — geser ke sampingnya dulu
+                say("Karakter di tile target drop, geser ke sampingnya")
+                for _, cand in ipairs({ { Pabrik.DropTileX + 1, Pabrik.DropTileY }, { Pabrik.DropTileX - 1, Pabrik.DropTileY } }) do
+                    if not live() then break end
+                    if openAt(cand[1], cand[2]) and realSupport(cand[1], cand[2]) and walkTo(cand[1], cand[2], 30) then break end
+                end
+                s = playerState()
+                if s then sx, sy = startNode(s) end
+            end
+            if s and sx ~= Pabrik.DropTileX then
+                tileMode = true
+                tileFace = (Pabrik.DropTileX > sx) and 1 or -1
+            end
+        end
         if s and tileMode then
             Pabrik.Zone = { world = Guard.worldName(), x = Pabrik.DropTileX + 0.5, y = Pabrik.DropTileY + 0.5 }
         elseif s then
@@ -8136,6 +8153,19 @@ Auto.here = function()
     if s then return startNode(s) end
     return nil
 end
+-- Tile target drop DARI posisi berdiri sekarang (posisi karakter TIDAK pindah):
+-- utamakan tile display persis di kiri/kanan tile berdiri, cadangan: tile di depan arah hadap.
+Auto.dropTarget = function()
+    local s = playerState()
+    if not s then return nil end
+    local x, y = startNode(s)
+    for _, dx in ipairs({ -1, 1 }) do
+        local it = fgItemAt(x + dx, y)
+        if it and it.display then return x + dx, y end
+    end
+    local dir = (s.facing or 1) < 0 and -1 or 1
+    return x + dir, y
+end
 Auto.startClear = startClear
 Auto.startFarmer = startFarmer
 Auto.updateClearStatus = updateClearStatus
@@ -8704,7 +8734,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.7 | Tester",
+    Author = "v5.9.9.8 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11978,7 +12008,7 @@ do (function()
     safe(function()
         dBox:Button({
             Title = "Pakai posisi sekarang untuk drop",
-            Desc = "Berdiri di tempat drop (boleh di world lain), lalu tekan",
+            Desc = "Ini POSISI KARAKTER berdiri pas drop (boleh di world lain). Berdiri di sebelah display block, lalu tekan",
             Callback = function()
                 local x, y = Auto.here()
                 if not x then
@@ -11998,21 +12028,28 @@ do (function()
 
     safe(function()
         dBox:Button({
-            Title = "Pakai tile ini sebagai tile jatuhnya drop",
-            Desc = "Berdiri di tile tempat item harus mendarat, lalu tekan. Pas drop, karakter berdiri di samping tile ini dan menghadap ke arahnya, jadi jatuhnya selalu di tile yang sama",
+            Title = "Pakai tile display di depan sebagai target drop",
+            Desc = "Berdiri di POSISI KARAKTER (sebelah display block) menghadap ke display, lalu tekan. Yang disimpan itu tile display-nya — karakter tetap berdiri di posisimu, tidak pindah ke tile display",
             Callback = function()
-                local x, y = Auto.here()
-                if not x then
+                local hx, hy = Auto.here()
+                if not hx then
                     notify("Titik Drop", "Kamu belum masuk world", 3)
                     return
                 end
-                Pabrik.DropTileX, Pabrik.DropTileY = x, y
+                local tx, ty = Auto.dropTarget()
+                if not tx then
+                    notify("Titik Drop", "Kamu belum masuk world", 3)
+                    return
+                end
+                Pabrik.DropTileX, Pabrik.DropTileY = tx, ty
+                -- posisi karakter belum diatur sama sekali? sekalian pakai posisi berdiri sekarang
+                if Pabrik.DropX < 0 then Pabrik.DropX, Pabrik.DropY = hx, hy end
                 -- world ikut diisi, kecuali sudah pakai format WORLD:ID
                 if not string.find(Pabrik.DropWorld or "", ":", 1, true) then
                     Pabrik.DropWorld = Guard.worldName()
                     if UI.DropWorldInput then pcall(function() UI.DropWorldInput:Set(Pabrik.DropWorld) end) end
                 end
-                notify("Titik Drop", ("Tile jatuhnya drop (%d,%d) di %s"):format(x, y, Pabrik.DropWorld), 4)
+                notify("Titik Drop", ("Target drop (display) (%d,%d), posisi karakter (%d,%d) di %s"):format(tx, ty, Pabrik.DropX, Pabrik.DropY, Pabrik.DropWorld), 4)
             end,
         })
     end)
