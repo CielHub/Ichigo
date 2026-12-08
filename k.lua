@@ -6396,7 +6396,14 @@ local function pabrikStep(o)
         -- block sudah >= 170, atau seed hampir penuh (siklus dimajukan supaya seed
         -- hasil panen tidak mubazir). 1x panen bisa kena beberapa pohon, jadi ambang
         -- 170 menyisakan ruang dari batas inventori 200.
-        if blocks >= BREAK_AT or seeds >= CAP - 20 then
+        -- v5.9.9.14: jalan pintas seed WAJIB ada block yang bisa di-break
+        -- (blocks > 0). Dulu: seed >= 170 + block 0 (mis. mulai sesi bawa sisa
+        -- 180 seed) -> panen diskip total, break tidak jalan (tidak ada block),
+        -- tanam tidak ada tile kosong (world penuh pohon siap) -> fase muter
+        -- panen->break->tanam->tunggu selamanya, harvest 0, karakter diam.
+        -- Sekarang block 0 = panen jalan normal; seed yang naik ke 200 selama
+        -- panen tetap dijaga drop darurat di atas.
+        if blocks >= BREAK_AT or (seeds >= CAP - 20 and blocks > 0) then
             o.phase = "break"
             return "next"
         end
@@ -8893,7 +8900,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.13 | Tester",
+    Author = "v5.9.9.14 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
