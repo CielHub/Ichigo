@@ -217,8 +217,8 @@ local Pabrik = {
     Drop = true,
     Keep = 50,           -- (lama, tak dipakai lagi) seed yang disisakan untuk ditanam lagi
     DropAt = 200,        -- (lama, tak dipakai lagi) drop kalau seed sudah sebanyak ini
-    DropLimit = 190,     -- OTOMATIS (bukan setting): sisa tanam disimpan di tas; >= ini baru di-drop
-    DropKeep = 50,       -- OTOMATIS: sisa yang tetap disimpan di tas sesudah drop otomatis
+    DropLimit = 180,     -- OTOMATIS (bukan setting): ambang SURPLUS sesudah tanam (sisa seed - kebutuhan tanam); surplus >= ini baru di-drop (v5.9.9.15)
+    DropKeep = 50,       -- OTOMATIS: jumlah SURPLUS yang tetap disimpan di tas sesudah drop surplus
     DropWorld = "",      -- "" = world ini | "WORLD" | "WORLD:ID"
     DropX = -1, DropY = -1,
     DropTileX = -1, DropTileY = -1, -- tile jatuhnya drop (item harus mendarat di tile ini; -1 = cara lama)
@@ -5988,16 +5988,21 @@ end
 --           jatuh dari panen DITAHAN (tidak ditanam di fase ini).
 --   BREAK : dimulai saat block >= BREAK_AT (170): jalan ke posisi break, Auto Farm
 --           (place + break) di tile pabrik sampai block HABIS. Juga jalan sebagai
---           "flush" saat pohon habis total walau block < 170, atau saat seed hampir
---           penuh (siklus dimajukan supaya seed tidak mubazir).
+--           "flush" saat pohon habis total walau block < 170. Jumlah seed TIDAK
+--           pernah jadi pemicu pindah fase (v5.9.9.15) — seed cuma dijaga
+--           pengaman kapasitas (drop darurat 200 + pengawas break di CAP).
 --   TANAM : tanam semua seed (hasil panen + hasil break) ke tile lahan yang kosong,
 --           mode cepat: semua tile kosong terjangkau diisi per pemberhentian.
+--           Selesai HANYA sesudah 3x scan idle terverifikasi; hasil "wait"
+--           (karakter mati / tidak terbaca / tidak napak tanah) tidak pernah
+--           menyelesaikan fase ini.
 --   TUNGGU: tunggu pohon siap, lalu kembali ke PANEN
---   DROP  : drop cuma jalan di AKHIR fase TANAM, dari sisa seed yang memang
---           tidak muat ditanam. Sisa di bawah DropLimit (190, OTOMATIS — bukan
---           setting) DISIMPAN buat siklus berikutnya; >= DropLimit baru dibuang
---           sampai sisa DropKeep (50). Satu-satunya drop di luar itu: DARURAT
---           saat seed mentok 200 di tengah panen. Seed hasil break selalu ditanam dulu.
+--   DROP  : drop normal cuma jalan di AKHIR fase TANAM, dihitung dari SURPLUS:
+--           surplus = sisa seed - tile yang masih perlu ditanami. Surplus >=
+--           DropLimit (180, OTOMATIS — bukan setting) dibuang sampai sisa
+--           surplus DropKeep (50); di bawah itu DISIMPAN buat siklus
+--           berikutnya. Satu-satunya drop di luar itu: DARURAT saat seed
+--           mentok 200 di tengah siklus. Seed hasil break selalu ditanam dulu.
 -- Inventori maksimal 200 per item, jadi semua fase dijaga supaya tidak penuh.
 -- Drop yang jatuh di tempat drop tidak di-collect lagi.
 local BOOT_SEEDS = 10 -- (mode produksi) cukup seed segini untuk mulai tanam
@@ -6049,6 +6054,46 @@ local function pabrikCfg(o, harvest, plant)
         end,
         onPlant = function() Pabrik.Planted += 1 end,
     }
+end
+
+-- v5.9.9.15: hitung KEBUTUHAN TANAM = jumlah tile yang masih bisa & perlu
+-- ditanami seed ini, dengan kriteria yang sama seperti target tanam
+-- farmerScan/farmerWorkInReach (fg kosong + plantSpotOk; di dalam plantSet
+-- lahan kalau bukan WholeWorld). Dipakai cek SURPLUS sesudah TANAM selesai:
+-- surplus = sisa seed - kebutuhan ini. Tile yang sedang kena skip sesaat
+-- TETAP dihitung (mereka masih perlu ditanami nanti), jadi seed buat mereka
+-- tidak ikut ke-drop. Hasil nil = world tidak terbaca -> surplus TIDAK
+-- boleh dihitung (jangan drop berdasarkan tebakan).
+-- Ditulis sebagai field Pabrik (bukan local baru — jaga batas 200 local executor).
+Pabrik.plantNeed = function(o)
+    local w = Refs.World
+    if not w then return nil end
+    local n = 0
+    local scanned = 0
+    local function countTile(x, y, idx)
+        if fgIdAt(x, y) == 0 and not (o.exclude and o.exclude[idx]) and plantSpotOk(x, y, o.seed) then
+            n += 1
+        end
+        scanned += 1
+        if scanned >= 3000 then
+            scanned = 0
+            task.wait()
+            if o.live and not o.live() then return false end
+        end
+        return true
+    end
+    if not o.whole then
+        for idx in pairs(landPlantSet(true)) do
+            if not countTile(idx % w.w, idx // w.w, idx) then return nil end
+        end
+        return n
+    end
+    for y = 0, w.h - 1 do
+        for x = 0, w.w - 1 do
+            if not countTile(x, y, y * w.w + x) then return nil end
+        end
+    end
+    return n
 end
 
 -- Break block di posisi pabrik (pakai Auto Farm dengan tile & block pabrik)
@@ -6384,7 +6429,9 @@ local function pabrikStep(o)
     -- sampai sisa DropKeep, supaya seed panen berikutnya tidak kebuang game.
     -- Drop normal TIDAK di sini — adanya di akhir fase TANAM (sisa yang memang
     -- tidak muat ditanam), supaya seed hasil break selalu ditanam dulu.
-    -- Ambang & sisa drop OTOMATIS (DropLimit/DropKeep), bukan setting user (v5.9.9.10).
+    -- Drop darurat = pengaman kapasitas saja (bukan pemicu pindah fase, fase
+    -- tidak berubah sesudah drop ini): buang s.d. sisa DropKeep. Drop normal
+    -- berbasis SURPLUS ada di akhir fase TANAM (v5.9.9.15).
     if o.drop and Pabrik.Drop and seeds >= 200 and seeds > Pabrik.DropKeep
         and os.clock() >= (Pabrik.DropOffUntil or 0) then
         pabrikDrop(o.seed, seeds - Pabrik.DropKeep, o.live)
@@ -6392,18 +6439,16 @@ local function pabrikStep(o)
     end
 
     if o.phase == "panen" then
-        -- Ambang siklus tercapai -> langsung BREAK (tanam TIDAK nyelip di tengah panen):
-        -- block sudah >= 170, atau seed hampir penuh (siklus dimajukan supaya seed
-        -- hasil panen tidak mubazir). 1x panen bisa kena beberapa pohon, jadi ambang
-        -- 170 menyisakan ruang dari batas inventori 200.
-        -- v5.9.9.14: jalan pintas seed WAJIB ada block yang bisa di-break
-        -- (blocks > 0). Dulu: seed >= 170 + block 0 (mis. mulai sesi bawa sisa
-        -- 180 seed) -> panen diskip total, break tidak jalan (tidak ada block),
-        -- tanam tidak ada tile kosong (world penuh pohon siap) -> fase muter
-        -- panen->break->tanam->tunggu selamanya, harvest 0, karakter diam.
-        -- Sekarang block 0 = panen jalan normal; seed yang naik ke 200 selama
-        -- panen tetap dijaga drop darurat di atas.
-        if blocks >= BREAK_AT or (seeds >= CAP - 20 and blocks > 0) then
+        -- PANEN selesai HANYA saat block mencapai BREAK_AT, atau saat tidak
+        -- ada lagi pohon siap (cabang idle di bawah). Jumlah seed BUKAN
+        -- pemicu pindah fase (v5.9.9.15): versi lama memakai
+        -- "seeds >= CAP - 20" (total seed >= 170) yang menghentikan panen di
+        -- tengah jalan walau pohon siap masih ribuan — dengan block 0 malah
+        -- jadi korsel fase panen->break->tanam->tunggu tanpa panen sama
+        -- sekali (kasus BETTERLANG seed 180, harvest 0). Seed yang menumpuk
+        -- selama panen dijaga pengaman kapasitas saja: drop darurat di 200
+        -- (di atas, tidak mengubah fase) dan pengawas sesi break di CAP.
+        if blocks >= BREAK_AT then
             o.phase = "break"
             return "next"
         end
@@ -6448,11 +6493,17 @@ local function pabrikStep(o)
             o.plantSweepAt = nil
             FC = pabrikCfg(o, false, true)
             local r = fieldStep()
-            -- v5.9.9.12: hasil "wait" dari fieldStep (karakter mati / tidak kebaca /
-            -- tidak napak tanah) BUKAN kemajuan — jangan reset hitungan sapuan.
-            -- Dulu: tiap "wait" me-reset plantSweep ke 0, jadi sapuan muter 1/3 <->
-            -- 2/3 selamanya dan TANAM tidak pernah selesai (macet semalaman di 189).
-            local forceDone = false
+            -- "wait" dari fieldStep (karakter mati / tidak kebaca / tidak napak
+            -- tanah) BUKAN kemajuan dan BUKAN keberhasilan:
+            -- - hitungan sapuan TIDAK di-reset (v5.9.9.12 — dulu tiap "wait"
+            --   me-reset plantSweep ke 0, sapuan muter 1/3 <-> 2/3 selamanya);
+            -- - TANAM TIDAK dinyatakan selesai (v5.9.9.15 — forceDone 30 dtk
+            --   dari .12 DICABUT: sisa seed dari tanam yang gagal tidak boleh
+            --   dihitung sebagai surplus).
+            -- Recovery aman & terukur: tiap 30 dtk macet, cache jangkauan
+            -- dibuang supaya scan berikutnya menghitung ulang dari posisi
+            -- terbaru; sapuan lanjut sendiri begitu kondisi karakter pulih.
+            -- TANAM hanya selesai lewat 3x "idle" terverifikasi di bawah.
             if r == "wait" then
                 o.plantStallAt = o.plantStallAt or os.clock()
                 local st = playerState()
@@ -6462,45 +6513,53 @@ local function pabrikStep(o)
                     or "nunggu kondisi karakter"
                 local stuckFor = math.floor(os.clock() - o.plantStallAt)
                 Pabrik.Status = ("Tanam: %s, nunggu... (%d dtk)"):format(why, stuckFor)
-                if os.clock() - o.plantStallAt > 30 then
-                    -- 30 dtk tanpa kemajuan tanam sama sekali: paksa TANAM selesai,
-                    -- lanjut ke cek drop sisa + TUNGGU. Tidak boleh macet semalaman.
-                    o.plantStallAt = nil
-                    forceDone = true
-                else
-                    return "wait"
+                if stuckFor >= 30 and os.clock() - (o.plantStallRec or 0) >= 30 then
+                    o.plantStallRec = os.clock()
+                    Reach = nil -- buang cache jangkauan: paksa hitung ulang scan/jalur
                 end
+                return "wait"
             elseif r ~= "idle" then
                 o.plantSweep = 0 -- ada kerjaan beneran: hitungan sapuan ulang mulai dari nol lagi
                 o.plantStallAt = nil
+                o.plantStallRec = nil
                 return r
             end
-            if not forceDone then
-                -- idle: scan tidak menemukan target — bisa jadi sisa bolong masih kena
-                -- lewati sesaat (sekarang cuma ±5 dtk). Sapu ulang 2x dengan jeda 3 dtk
-                -- sebelum fase TANAM dinyatakan selesai.
-                o.plantSweep = (o.plantSweep or 0) + 1
-                if o.plantSweep < 3 then
-                    o.plantSweepAt = os.clock() + 3
-                    Pabrik.Status = ("Tanam: sapuan ulang %d/3, cek sisa bolong..."):format(o.plantSweep)
-                    return "wait"
-                end
+            o.plantStallAt = nil
+            o.plantStallRec = nil
+            -- idle: scan tidak menemukan target — bisa jadi sisa bolong masih kena
+            -- lewati sesaat (sekarang cuma ±5 dtk). Sapu ulang 2x dengan jeda 3 dtk
+            -- sebelum fase TANAM dinyatakan selesai.
+            o.plantSweep = (o.plantSweep or 0) + 1
+            if o.plantSweep < 3 then
+                o.plantSweepAt = os.clock() + 3
+                Pabrik.Status = ("Tanam: sapuan ulang %d/3, cek sisa bolong..."):format(o.plantSweep)
+                return "wait"
             end
         end
         o.plantSweep = 0
         o.plantSweepAt = nil
         o.plantStallAt = nil
+        o.plantStallRec = nil
         clearHarvestRows()
         o.phase = "tunggu"
-        -- DROP SISA TANAM: tanam sudah mentok (tidak ada tile kosong lagi), jadi
-        -- seed yang tersisa di tas adalah lebihan beneran. Sisa DISIMPAN terus
-        -- (ikut siklus berikutnya) — cuma kalau sisa >= DropLimit (otomatis 190)
-        -- baru di-drop ke titik drop, sisakan DropKeep. Di bawah itu: tidak drop.
+        -- CEK SURPLUS (v5.9.9.15, Opsi A): TANAM baru saja selesai
+        -- TERVERIFIKASI (3x scan idle berturut-turut dalam kondisi karakter
+        -- valid — hasil "wait" tidak pernah menyelesaikan fase ini).
+        -- Surplus BUKAN total seed: surplus = sisa seed - tile yang masih
+        -- perlu ditanami (Pabrik.plantNeed, kriteria target tanam yang sama).
+        -- Surplus >= DropLimit (180) -> drop s.d. sisa surplus DropKeep (50).
+        -- Surplus di bawah itu, atau kebutuhan tanam tidak terbaca (nil):
+        -- SIMPAN — jangan drop seed yang masih diperlukan / belum terhitung.
         if o.drop and Pabrik.Drop and os.clock() >= (Pabrik.DropOffUntil or 0) then
             local left = invCount(o.seed)
-            if left >= Pabrik.DropLimit and left > Pabrik.DropKeep then
-                pabrikDrop(o.seed, left - Pabrik.DropKeep, o.live)
-                return "drop"
+            local need = Pabrik.plantNeed and Pabrik.plantNeed(o)
+            if need then
+                local surplus = left - need
+                if surplus >= Pabrik.DropLimit and surplus > Pabrik.DropKeep then
+                    Pabrik.Status = ("Cek surplus: sisa %d - kebutuhan tanam %d = surplus %d, drop %d..."):format(left, need, surplus, surplus - Pabrik.DropKeep)
+                    pabrikDrop(o.seed, surplus - Pabrik.DropKeep, o.live)
+                    return "drop"
+                end
             end
         end
         return "next"
@@ -8900,7 +8959,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.14 | Tester",
+    Author = "v5.9.9.15 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -11692,7 +11751,7 @@ do (function()
                     block and itemName(block) or "-", block and invCount(block) or 0),
                 ("Break  : %s | tile %d"):format(Pabrik.BreakX >= 0 and ("(" .. Pabrik.BreakX .. "," .. Pabrik.BreakY .. ")")
                     or "belum diatur", countKeys(Pabrik.Tiles)),
-                ("Drop   : %s | otomatis: drop sisa tanam >= %d, sisakan %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.DropLimit, Pabrik.DropKeep),
+                ("Drop   : %s | otomatis: drop SURPLUS tanam >= %d, sisakan surplus %d"):format(Pabrik.Drop and dropAt or "mati", Pabrik.DropLimit, Pabrik.DropKeep),
                 ("Hasil  : panen %d | tanam %d | di-drop %d"):format(Pabrik.Harvested, Pabrik.Planted, Pabrik.Dropped),
                 (Pabrik.ZoneCount or 1) > 1 and (function()
                     local total = #Auto.landRows()
