@@ -6543,10 +6543,11 @@ local function pabrikLoop(runId)
         if r ~= "idle" then o.stuckAt = nil end
         if r == "idle" then
             local seeds, blocks = invCount(o.seed), invCount(o.block)
-            if not nextReady and (nReady or 0) == 0 and seeds <= 0 and blocks <= 0 then
-                if Pabrik.stop then Pabrik.stop("Seed & block habis, tidak ada pohon tumbuh") end
-                break
-            end
+            -- v5.9.9.13: TIDAK ada lagi stop otomatis walau seed & block habis
+            -- total dan tidak ada pohon tumbuh (permintaan user: loop mutlak
+            -- terus). Kondisi itu jatuh ke status "habis, menunggu..." di bawah
+            -- dan loop tetap ngecek tiap detik — siapa tau pohon / seed baru
+            -- muncul (dipanen/ditanam orang lain, seed diambil dari stok, dll).
             if (nReady or 0) > 0 then
                 -- ada pohon siap tapi tidak terjangkau: lama-lama reset daftar lewati & jalur
                 o.stuckAt = o.stuckAt or os.clock()
@@ -6557,7 +6558,9 @@ local function pabrikLoop(runId)
                     Reach = nil
                 end
             end
-            if seeds >= CAP - 20 and not (Pabrik.Drop and Pabrik.pointSet()) then
+            if not nextReady and (nReady or 0) == 0 and seeds <= 0 and blocks <= 0 then
+                Pabrik.Status = "Seed & block habis, menunggu pohon / seed baru..."
+            elseif seeds >= CAP - 20 and not (Pabrik.Drop and Pabrik.pointSet()) then
                 Pabrik.Status = ("Seed hampir penuh (%d): atur titik drop & nyalakan Auto drop seed"):format(seeds)
             elseif (nReady or 0) > 0 then
                 Pabrik.Status = nReady .. " pohon siap belum terjangkau, dicoba lagi"
@@ -8890,7 +8893,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.12 | Tester",
+    Author = "v5.9.9.13 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
