@@ -6441,22 +6441,48 @@ local function pabrikStep(o)
             o.plantSweepAt = nil
             FC = pabrikCfg(o, false, true)
             local r = fieldStep()
-            if r ~= "idle" then
-                o.plantSweep = 0 -- ada kemajuan: hitungan sapuan ulang mulai dari nol lagi
+            -- v5.9.9.12: hasil "wait" dari fieldStep (karakter mati / tidak kebaca /
+            -- tidak napak tanah) BUKAN kemajuan — jangan reset hitungan sapuan.
+            -- Dulu: tiap "wait" me-reset plantSweep ke 0, jadi sapuan muter 1/3 <->
+            -- 2/3 selamanya dan TANAM tidak pernah selesai (macet semalaman di 189).
+            local forceDone = false
+            if r == "wait" then
+                o.plantStallAt = o.plantStallAt or os.clock()
+                local st = playerState()
+                local why = (not st) and "karakter / world belum kebaca"
+                    or (st.dead and "karakter mati")
+                    or (not st.grounded and "karakter belum napak tanah")
+                    or "nunggu kondisi karakter"
+                local stuckFor = math.floor(os.clock() - o.plantStallAt)
+                Pabrik.Status = ("Tanam: %s, nunggu... (%d dtk)"):format(why, stuckFor)
+                if os.clock() - o.plantStallAt > 30 then
+                    -- 30 dtk tanpa kemajuan tanam sama sekali: paksa TANAM selesai,
+                    -- lanjut ke cek drop sisa + TUNGGU. Tidak boleh macet semalaman.
+                    o.plantStallAt = nil
+                    forceDone = true
+                else
+                    return "wait"
+                end
+            elseif r ~= "idle" then
+                o.plantSweep = 0 -- ada kerjaan beneran: hitungan sapuan ulang mulai dari nol lagi
+                o.plantStallAt = nil
                 return r
             end
-            -- idle: scan tidak menemukan target — bisa jadi sisa bolong masih kena
-            -- lewati sesaat (sekarang cuma ±5 dtk). Sapu ulang 2x dengan jeda 3 dtk
-            -- sebelum fase TANAM dinyatakan selesai.
-            o.plantSweep = (o.plantSweep or 0) + 1
-            if o.plantSweep < 3 then
-                o.plantSweepAt = os.clock() + 3
-                Pabrik.Status = ("Tanam: sapuan ulang %d/3, cek sisa bolong..."):format(o.plantSweep)
-                return "wait"
+            if not forceDone then
+                -- idle: scan tidak menemukan target — bisa jadi sisa bolong masih kena
+                -- lewati sesaat (sekarang cuma ±5 dtk). Sapu ulang 2x dengan jeda 3 dtk
+                -- sebelum fase TANAM dinyatakan selesai.
+                o.plantSweep = (o.plantSweep or 0) + 1
+                if o.plantSweep < 3 then
+                    o.plantSweepAt = os.clock() + 3
+                    Pabrik.Status = ("Tanam: sapuan ulang %d/3, cek sisa bolong..."):format(o.plantSweep)
+                    return "wait"
+                end
             end
         end
         o.plantSweep = 0
         o.plantSweepAt = nil
+        o.plantStallAt = nil
         clearHarvestRows()
         o.phase = "tunggu"
         -- DROP SISA TANAM: tanam sudah mentok (tidak ada tile kosong lagi), jadi
@@ -8864,7 +8890,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.11 | Tester",
+    Author = "v5.9.9.12 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
