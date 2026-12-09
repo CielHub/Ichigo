@@ -8959,7 +8959,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.15 | Tester",
+    Author = "v5.9.9.16 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -12627,6 +12627,113 @@ safe(function()
                 local okc = false
                 if setclipboard then okc = pcall(setclipboard, text) end
                 notify("Diagnosa Pohon & Animasi", okc and "Laporan disalin ke clipboard" or "setclipboard tidak ada, lihat console", 5)
+            end)
+        end,
+    })
+end)
+
+-- v5.9.9.16: Diagnosa Shop — spy 45 detik di field Net.call & World.call.
+-- Tujuannya menemukan format perintah beli shop yang asli (buat fitur Auto
+-- Beli WL) TANPA menebak: user beli 1 pack manual, semua panggilan yang
+-- lewat tercatat (argumen + hasil), lalu fungsi asli dipulihkan persis.
+-- Wrapper transparan: argumen diteruskan apa adanya, hasil dikembalikan
+-- apa adanya (multi-return dijaga), error diteruskan lagi.
+safe(function()
+    Box.ConnMain:Button({
+        Title = "Diagnosa Shop",
+        Desc = "Rekam panggilan Net/World 45 detik: beli 1 pack manual, laporan tersalin otomatis",
+        Callback = function()
+            if State.ShopSpy then
+                notify("Diagnosa Shop", "Spy sedang merekam, tunggu sampai selesai", 3)
+                return
+            end
+            if not (NetOk and type(Net) == "table" and type(Net.call) == "function") then
+                notify("Diagnosa Shop", "Net.call tidak ada: tekan 'Hubungkan ke game' dulu", 4)
+                return
+            end
+            State.ShopSpy = true
+            local t0 = os.clock()
+            local L = {}
+            local function add(s) L[#L + 1] = tostring(s) end
+            local function ser(v, depth)
+                local tv = typeof(v)
+                if tv == "string" then
+                    if #v > 60 then return '"' .. string.sub(v, 1, 60) .. '~"' end
+                    return '"' .. v .. '"'
+                elseif tv == "number" or tv == "boolean" or v == nil then
+                    return tostring(v)
+                elseif tv == "table" and (depth or 0) < 1 then
+                    local parts, n = {}, 0
+                    for k, x in pairs(v) do
+                        n += 1
+                        if n > 6 then
+                            parts[#parts + 1] = ".."
+                            break
+                        end
+                        parts[#parts + 1] = tostring(k) .. "=" .. ser(x, (depth or 0) + 1)
+                    end
+                    return "{" .. table.concat(parts, ", ") .. "}"
+                end
+                return tv
+            end
+            local function serArgs(...)
+                local parts = {}
+                for i = 1, select("#", ...) do parts[#parts + 1] = ser(select(i, ...)) end
+                return table.concat(parts, ", ")
+            end
+            local logged, dropped = 0, 0
+            local function pack(...)
+                return { n = select("#", ...), ... }
+            end
+            local function wrapCall(orig, name)
+                return function(...)
+                    if logged < 60 then
+                        logged += 1
+                        add(("  [%5.1f] %s(%s)"):format(os.clock() - t0, name, serArgs(...)))
+                    else
+                        dropped += 1
+                    end
+                    local res = pack(pcall(orig, ...))
+                    if res[1] then
+                        if logged <= 60 then
+                            local parts = {}
+                            for i = 2, res.n do parts[#parts + 1] = ser(res[i]) end
+                            add("        -> ok " .. table.concat(parts, ", "))
+                        end
+                        return table.unpack(res, 2, res.n)
+                    end
+                    if logged <= 60 then add("        -> ERR " .. ser(res[2])) end
+                    error(res[2], 0)
+                end
+            end
+            local origNetCall = Net.call
+            Net.call = wrapCall(origNetCall, "Net.call")
+            local w = Refs.World
+            local origWorldCall = w and rawget(w, "call")
+            if type(origWorldCall) == "function" then
+                rawset(w, "call", wrapCall(origWorldCall, "World.call"))
+            end
+            local gems0 = (Stats.gemsNow and Stats.gemsNow()) or nil
+            local wl0 = invCount(242)
+            add("== Diagnosa Shop | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
+            add("MULAI: gems=" .. tostring(gems0) .. " | World Lock (242)=" .. wl0
+                .. " | World.call " .. (type(origWorldCall) == "function" and "ikut direkam" or "tidak ada"))
+            notify("Diagnosa Shop", "Spy AKTIF 45 detik: beli World Lock Pack manual SEKARANG", 5)
+            task.delay(45, function()
+                Net.call = origNetCall
+                if w and type(origWorldCall) == "function" then rawset(w, "call", origWorldCall) end
+                State.ShopSpy = false
+                local gems1 = (Stats.gemsNow and Stats.gemsNow()) or nil
+                local wl1 = invCount(242)
+                local dg = (gems0 and gems1) and (gems1 - gems0) or nil
+                add(("SELESAI: gems=%s (%s) | World Lock=%d (%+d) | tercatat=%d panggilan%s"):format(
+                    tostring(gems1), dg and ("%+d"):format(dg) or "?", wl1, wl1 - wl0, logged,
+                    dropped > 0 and (", " .. dropped .. " terlewat batas log") or ""))
+                local text = table.concat(L, "\n")
+                print(text)
+                local okc = false
+                if setclipboard then okc = pcall(setclipboard, text) end
+                notify("Diagnosa Shop", okc and "Laporan disalin ke clipboard" or "setclipboard tidak ada, lihat console", 5)
             end)
         end,
     })
