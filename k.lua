@@ -9008,7 +9008,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v7.1 | Tester",
+    Author = "v7.2 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -10300,28 +10300,46 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             end
         end
         local scanned = 0
+        local fallback = nil
         for _, v in ipairs(getgc(true)) do
             scanned += 1
             if scanned % 3000 == 0 then task.wait() end
             if type(v) == "table"
                 and rawget(v, "back") ~= nil and rawget(v, "face") ~= nil
                 and rawget(v, "shirt") ~= nil and rawget(v, "hair") ~= nil then
-                local out, nums, valid = {}, 0, true
-                for _, k in ipairs(WL_OUTFIT_KEYS) do
+                -- v7.2: kunci INTI (back/face/shirt/hair — yang benar-benar
+                -- dikirim game) wajib ada di inventori sendiri; peta nomor
+                -- slot (back=9 dst) gugur di sini. Angka NON-inti di luar
+                -- inventori tidak lagi menggagalkan kandidat — cukup tidak
+                -- dikirim (dulu: satu angka asing = seluruh tabel tertolak).
+                local coreOk, coreNums = true, 0
+                for _, k in ipairs({ "back", "face", "shirt", "hair" }) do
                     local val = rawget(v, k)
                     if type(val) == "number" then
-                        if not ids[val] then
-                            valid = false
-                            break
-                        end
-                        out[k] = val
-                        nums += 1
+                        if ids[val] then coreNums += 1 else coreOk = false break end
                     end
                 end
-                if valid and nums >= 1 then return out end
+                if coreOk and coreNums >= 2 then
+                    local out, nums, strict = {}, 0, true
+                    for _, k in ipairs(WL_OUTFIT_KEYS) do
+                        local val = rawget(v, k)
+                        if type(val) == "number" then
+                            if ids[val] then
+                                out[k] = val
+                                nums += 1
+                            else
+                                strict = false
+                            end
+                        end
+                    end
+                    if nums >= 2 then
+                        if strict then return out end
+                        if not fallback then fallback = out end
+                    end
+                end
             end
         end
-        return nil
+        return fallback
     end
 
     -- Beli 1 World Lock Pack. Hasil: ok, pesan. Sukses HANYA kalau server
@@ -10370,11 +10388,21 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         return false, ("Server bilang sukses tapi WL tidak bertambah (WL tetap %d)"):format(invCount(242))
     end
 
-    function Bonus.wlTick()
+    local function wlTickBody()
         local WL = Pabrik.WL
-        if WL.Busy or WL.FailStop then return end
-        if not NetOk then return end
-        if DropTripActive or Pabrik.Traveling then return end
+        if WL.Busy then return end
+        if WL.FailStop then
+            WL.Text = "Berhenti (FailStop) — matikan lalu nyalakan lagi toggle-nya untuk reset"
+            return
+        end
+        if not NetOk then
+            WL.Text = "Menunggu koneksi game (NetOk=false)"
+            return
+        end
+        if DropTripActive or Pabrik.Traveling then
+            WL.Text = "Menunggu: perjalanan drop sedang berjalan"
+            return
+        end
         WL.Busy = true
         local gems = Stats.gemsNow and Stats.gemsNow()
         if gems and gems >= WL.GemsAt then
@@ -10386,6 +10414,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
                     notify("Auto Beli WL berhenti", msg, 6)
                     break
                 elseif st == nil then
+                    WL.Text = "Beli tertunda: " .. msg
                     break -- gagal sementara: diam, coba lagi tick berikutnya
                 end
                 notify("Auto Beli WL", msg, 4)
@@ -10396,6 +10425,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             WL.Busy = false
             return
         end
+        WL.Text = ("Menunggu gems: %s / %d"):format(gems and fmtN(gems) or "?", WL.GemsAt)
         local wl = invCount(242)
         if wl >= WL.DropAt and not State.Running and not Farmer.Running and not Pabrik.Running then
             local items = { { id = 242, n = wl } }
@@ -10407,6 +10437,20 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             end
         end
         WL.Busy = false
+    end
+
+    -- v7.2: pembungkus anti-macet — error di dalam tick TIDAK BOLEH menelan
+    -- fitur diam-diam lagi: Busy selalu dibersihkan, error ditulis ke status
+    -- dan diberitahukan sekali (diagnosis v7.1: tick bisa mati tanpa jejak).
+    function Bonus.wlTick()
+        local WL = Pabrik.WL
+        local okT, err = pcall(wlTickBody)
+        WL.Busy = false
+        if not okT then
+            local msg = "ERROR tick: " .. strip(err)
+            if WL.Text ~= msg then notify("Auto Beli WL", msg, 6) end
+            WL.Text = msg
+        end
     end
 
     -- Tes beli manual dari tombol (bypass ambang & toggle)
@@ -10585,10 +10629,11 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             if UI.WLStatus then
                 local WL = Pabrik.WL
                 local g = Stats.gemsNow and Stats.gemsNow()
-                local txt = ("Gems: %s | WL di tas: %d | Auto: %s | Ambang drop: %d WL\nTotal beli sesi: %d WL | Total drop sesi: %d WL\n%s")
+                local txt = ("Gems: %s | WL di tas: %d | Auto: %s | Ambang drop: %d WL\nTotal beli sesi: %d WL | Total drop sesi: %d WL\nNetOk: %s | Busy: %s | FailStop: %s\n%s")
                     :format(g and tostring(g) or "?", invCount(242),
                         WL.On and ("ON (beli ≥" .. WL.GemsAt .. " gems)") or "OFF",
-                        WL.DropAt, WL.Bought or 0, WL.DroppedWL or 0, WL.Text or "-")
+                        WL.DropAt, WL.Bought or 0, WL.DroppedWL or 0,
+                        tostring(NetOk), tostring(WL.Busy), tostring(WL.FailStop), WL.Text or "-")
                 pcall(function() UI.WLStatus:SetDesc(txt) end)
             end
         end
