@@ -222,6 +222,14 @@ local Pabrik = {
     DropWorld = "",      -- "" = world ini | "WORLD" | "WORLD:ID"
     DropX = -1, DropY = -1,
     DropTileX = -1, DropTileY = -1, -- tile jatuhnya drop (item harus mendarat di tile ini; -1 = cara lama)
+    WL = {               -- Auto Beli WL (v7.0): UI & mesin di tab Bonus; drop numpang trip Pabrik
+        On = false,      -- auto beli WL aktif
+        GemsAt = 20000,  -- beli pack kalau gems >= ini
+        DropAt = 10,     -- drop WL kalau di tas >= ini
+        Bought = 0,      -- total WL hasil beli sesi ini (tidak disimpan)
+        DroppedWL = 0,   -- total WL hasil drop sesi ini (tidak disimpan)
+        Text = "-",      -- status terakhir (tidak disimpan)
+    },
     Harvested = 0,
     Planted = 0,
     Dropped = 0,
@@ -1215,6 +1223,7 @@ Config.add("Pabrik", Pabrik, {
     "SeedId", "WholeWorld", "Order", "ZoneIndex", "ZoneCount", "Tiles", "BreakX", "BreakY",
     "Drop", "Keep", "DropAt", "DropWorld", "DropX", "DropY", "DropTileX", "DropTileY",
 })
+Config.add("WLShop", Pabrik.WL, { "On", "GemsAt", "DropAt" })
 Config.add("Bahasa", I18N, { "Saved", "Ask" })
 I18N.Lang = (I18N.Saved == "en") and "en" or "id"
 
@@ -6368,8 +6377,18 @@ end
 
 local function pabrikDrop(seed, n, live)
     local items = { { id = seed, n = n } }
+    -- v7.0: titip World Lock ke perjalanan drop yang sama kalau Auto Beli WL
+    -- nyala dan WL di tas sudah mencapai ambang drop-nya.
+    local wl = Pabrik.WL
+    if wl and wl.On and not wl.FailStop then
+        local c = invCount(242)
+        if c >= (wl.DropAt or 10) then
+            items[#items + 1] = { id = 242, n = c }
+        end
+    end
     local ok, why = dropTrip(items, live, function(t) Pabrik.Status = t end)
     Pabrik.Dropped += items[1].got or 0
+    if items[2] then Pabrik.WL.DroppedWL = (Pabrik.WL.DroppedWL or 0) + (items[2].got or 0) end
     if why == "home" then
         if Pabrik.stop then Pabrik.stop("Gagal pulang ke world pabrik " .. tostring(Pabrik.Home)) end
     elseif not ok then
@@ -8959,7 +8978,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.18 | Tester",
+    Author = "v7.0 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -10233,6 +10252,140 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         if UI.CodeStatus then pcall(function() UI.CodeStatus:SetDesc(c) end) end
     end
 
+    -- ===== Auto Beli WL (v7.0) =====
+    -- Format beli dari Diagnosa Shop (v5.9.9.17-.18): Net.call("BuyItem",
+    -- "wl_pack", snapshotInventori, outfitTerpakai) -> true,
+    -- {items, gems=sisa, rolled=false}; harga 20.000 gems = 10 WL.
+    local WL_OUTFIT_KEYS = { "hat", "chest", "shirt", "pants", "face", "back", "hair", "hand", "feet", "ances" }
+
+    -- Cari tabel outfit yang sedang dipakai: kuncinya back/face/shirt/hair,
+    -- dan SEMUA id baju di dalamnya harus ada di inventori sendiri (aturan
+    -- ini menolak peta nomor slot game yang bentuknya mirip).
+    local function wlFindOutfit()
+        if not getgc then return nil end
+        local ids = {}
+        if Refs.Inv and Refs.Inv.slots then
+            for _, sl in ipairs(Refs.Inv.slots) do
+                if sl.id then ids[sl.id] = true end
+            end
+        end
+        local scanned = 0
+        for _, v in ipairs(getgc(true)) do
+            scanned += 1
+            if scanned % 3000 == 0 then task.wait() end
+            if type(v) == "table"
+                and rawget(v, "back") ~= nil and rawget(v, "face") ~= nil
+                and rawget(v, "shirt") ~= nil and rawget(v, "hair") ~= nil then
+                local out, nums, valid = {}, 0, true
+                for _, k in ipairs(WL_OUTFIT_KEYS) do
+                    local val = rawget(v, k)
+                    if type(val) == "number" then
+                        if not ids[val] then
+                            valid = false
+                            break
+                        end
+                        out[k] = val
+                        nums += 1
+                    end
+                end
+                if valid and nums >= 1 then return out end
+            end
+        end
+        return nil
+    end
+
+    -- Beli 1 World Lock Pack. Hasil: ok, pesan. Sukses HANYA kalau server
+    -- membalas true dan gems berkurang tepat 20.000 (dari balasan server;
+    -- cadangan: baca ulang state lokal).
+    function Bonus.buyWL()
+        local WL = Pabrik.WL
+        if not (NetOk and type(Net) == "table" and type(Net.call) == "function") then
+            return false, "Belum terhubung ke game"
+        end
+        local gemsBefore = Stats.gemsNow and Stats.gemsNow()
+        if not gemsBefore then return false, "Gems belum terbaca" end
+        if gemsBefore < 20000 then return false, "Gems kurang dari harga pack (20.000)" end
+        if not (Refs.Inv and Refs.Inv.slots) then return false, "Inventori belum terbaca" end
+        local inv = {}
+        for i, slot in ipairs(Refs.Inv.slots) do
+            inv[i] = { id = slot.id, n = slot.n }
+        end
+        local outfit = wlFindOutfit()
+        if not outfit then return false, "Tabel outfit tidak ditemukan" end
+        local wlBefore = invCount(242)
+        local ok, good, data = netCall("BuyItem", "wl_pack", inv, outfit)
+        if not ok then return false, "Panggilan ke server error: " .. strip(good) end
+        if good ~= true or type(data) ~= "table" then
+            return false, "Server menolak pembelian"
+        end
+        local serverGems = tonumber(data.gems)
+        if serverGems and serverGems == gemsBefore - 20000 then
+            setGems(serverGems)
+            WL.Bought += 10
+            return true, ("Beli WL sukses: gems %d -> %d, WL di tas %d"):format(gemsBefore, serverGems, invCount(242))
+        end
+        task.wait(1)
+        local g2 = Stats.gemsNow and Stats.gemsNow()
+        local w2 = invCount(242)
+        if g2 == gemsBefore - 20000 and w2 == wlBefore + 10 then
+            WL.Bought += 10
+            return true, ("Beli WL sukses: gems %d -> %d, WL di tas %d"):format(gemsBefore, g2, w2)
+        end
+        return false, ("Balasan server tidak cocok (gems balasan=%s, lokal=%s, WL=%d)")
+            :format(tostring(data.gems), tostring(g2), w2)
+    end
+
+    function Bonus.wlTick()
+        local WL = Pabrik.WL
+        if WL.Busy or WL.FailStop then return end
+        if DropTripActive or Pabrik.Traveling then return end
+        WL.Busy = true
+        local gems = Stats.gemsNow and Stats.gemsNow()
+        if gems and gems >= WL.GemsAt then
+            for _ = 1, 3 do
+                local okB, msg = Bonus.buyWL()
+                WL.Text = msg
+                if not okB then
+                    WL.FailStop = true
+                    notify("Auto Beli WL berhenti", msg, 6)
+                    break
+                end
+                notify("Auto Beli WL", msg, 4)
+                local g2 = Stats.gemsNow and Stats.gemsNow()
+                if not g2 or g2 < WL.GemsAt then break end
+                task.wait(1)
+            end
+            WL.Busy = false
+            return
+        end
+        local wl = invCount(242)
+        if wl >= WL.DropAt and not State.Running and not Farmer.Running and not Pabrik.Running then
+            local items = { { id = 242, n = wl } }
+            local okD = dropTrip(items, function() return Pabrik.WL.On and alive() end,
+                function(t) Pabrik.WL.Text = t end)
+            if okD then
+                WL.DroppedWL += items[1].got or 0
+                WL.Text = ("Drop WL x%d selesai"):format(items[1].got or 0)
+            end
+        end
+        WL.Busy = false
+    end
+
+    -- Tes beli manual dari tombol (bypass ambang & toggle)
+    function Bonus.wlTestBuy()
+        local WL = Pabrik.WL
+        if WL.Busy then
+            notify("TES BELI WL", "Sedang ada proses beli/drop berjalan", 3)
+            return
+        end
+        WL.Busy = true
+        local okB, msg = Bonus.buyWL()
+        WL.Busy = false
+        WL.Text = msg
+        if okB then WL.FailStop = false end
+        notify(okB and "TES BELI WL BERHASIL" or "TES BELI WL GAGAL", msg, 6)
+    end
+
     task.spawn(function()
         while alive() do
             local now = os.clock()
@@ -10243,6 +10396,10 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             if Bonus.Redeem and now >= Bonus.NextCode then
                 Bonus.NextCode = now + Bonus.CodeEvery
                 pcall(Bonus.checkCodes)
+            end
+            if Pabrik.WL.On and now >= (Pabrik.WL.Next or 0) then
+                Pabrik.WL.Next = now + 3
+                pcall(Bonus.wlTick)
             end
             Bonus.updateStatus()
             task.wait(1)
@@ -10257,6 +10414,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     local BonusTab = makeTab("Bonus", "gift", "fitur")
     local bQuest = box(BonusTab, "Quest Harian", true)
     local bCode = box(BonusTab, "Redeem Code", true)
+    local bWL = box(BonusTab, "Auto Beli WL", true)
 
     safe(function()
         UI.QuestStatus = bQuest:Paragraph({ Title = "Status", Desc = "-" })
@@ -10324,6 +10482,80 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             end,
         })
     end)
+    safe(function()
+        UI.WLStatus = bWL:Paragraph({ Title = "Status", Desc = "-" })
+    end)
+
+    safe(function()
+        bWL:Toggle({
+            Title = "Auto Beli WL",
+            Desc = "Gems mencapai ambang -> beli World Lock Pack otomatis; WL dititip drop ke titik drop",
+            Value = Pabrik.WL.On,
+            Callback = function(on)
+                Pabrik.WL.On = on
+                if on then
+                    Pabrik.WL.FailStop = false
+                    Pabrik.WL.Next = 0
+                end
+            end,
+        })
+    end)
+
+    safe(function()
+        bWL:Input({
+            Title = "Beli kalau gems ≥",
+            Desc = "Ambang gems untuk beli pack (harga pack 20.000). Ketik angka lalu Enter",
+            Value = tostring(Pabrik.WL.GemsAt),
+            Placeholder = "20000",
+            Callback = function(text)
+                local n = tonumber((tostring(text or ""):gsub("[^%d]", "")))
+                if n then
+                    Pabrik.WL.GemsAt = math.max(20000, math.floor(n))
+                    notify("Auto Beli WL", "Ambang beli diatur ke " .. Pabrik.WL.GemsAt .. " gems", 3)
+                end
+            end,
+        })
+    end)
+
+    safe(function()
+        bWL:Input({
+            Title = "Drop WL kalau backpack ≥",
+            Desc = "Jumlah WL di tas untuk dititipkan ke perjalanan drop. Ketik angka lalu Enter",
+            Value = tostring(Pabrik.WL.DropAt),
+            Placeholder = "10",
+            Callback = function(text)
+                local n = tonumber((tostring(text or ""):gsub("[^%d]", "")))
+                if n then
+                    Pabrik.WL.DropAt = math.max(1, math.min(190, math.floor(n)))
+                    notify("Auto Beli WL", "Ambang drop WL diatur ke " .. Pabrik.WL.DropAt, 3)
+                end
+            end,
+        })
+    end)
+
+    safe(function()
+        bWL:Button({
+            Title = "TES BELI 1x (20.000 gems)",
+            Desc = "Beli 1 pack sekarang pakai rakitan script dan verifikasi hasilnya",
+            Callback = function() task.spawn(Bonus.wlTestBuy) end,
+        })
+    end)
+
+    task.spawn(function()
+        while alive() do
+            task.wait(2)
+            if UI.WLStatus then
+                local WL = Pabrik.WL
+                local g = Stats.gemsNow and Stats.gemsNow()
+                local txt = ("Gems: %s | WL di tas: %d | Auto: %s | Ambang drop: %d WL\nTotal beli sesi: %d WL | Total drop sesi: %d WL\n%s")
+                    :format(g and tostring(g) or "?", invCount(242),
+                        WL.On and ("ON (beli ≥" .. WL.GemsAt .. " gems)") or "OFF",
+                        WL.DropAt, WL.Bought or 0, WL.DroppedWL or 0, WL.Text or "-")
+                pcall(function() UI.WLStatus:SetDesc(txt) end)
+            end
+        end
+    end)
+
 end)() end
 
 ---------------------------------------------------------------------
