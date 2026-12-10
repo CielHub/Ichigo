@@ -6396,6 +6396,21 @@ local function pabrikDrop(seed, n, live)
     end
 end
 
+-- v7.1: perjalanan drop khusus World Lock (dipakai penyela WL di pabrikStep;
+-- penanganan hasil meniru pabrikDrop).
+local function pabrikDropWL(live)
+    local c = invCount(242)
+    if c <= 0 then return end
+    local items = { { id = 242, n = c } }
+    local ok, why = dropTrip(items, live, function(t) Pabrik.Status = t end)
+    Pabrik.WL.DroppedWL = (Pabrik.WL.DroppedWL or 0) + (items[1].got or 0)
+    if why == "home" then
+        if Pabrik.stop then Pabrik.stop("Gagal pulang ke world pabrik " .. tostring(Pabrik.Home)) end
+    elseif not ok then
+        Pabrik.DropOffUntil = os.clock() + ((why == "nopoint") and 60 or 120)
+    end
+end
+
 -- Auto Farm: seed hasil break sudah banyak -> jeda, drop seed ke titik drop,
 -- balik ke posisi farm, lalu lanjut lagi (dicek tiap 2 detik)
 task.spawn(function()
@@ -6455,6 +6470,21 @@ local function pabrikStep(o)
         and os.clock() >= (Pabrik.DropOffUntil or 0) then
         pabrikDrop(o.seed, seeds - Pabrik.DropKeep, o.live)
         return "drop"
+    end
+
+    -- v7.1: DROP WL menyela fase APA PUN (pola yang sama seperti drop darurat
+    -- di atas, atas permintaan user): WL mencapai ambang Auto Beli WL -> jeda,
+    -- antar WL ke titik drop, lalu fase lanjut lagi (fase TIDAK berubah).
+    -- Kalau darurat seed yang jalan, WL numpang di pabrikDrop — di sini cuma
+    -- menangani kasus tidak ada trip seed.
+    local wl = Pabrik.WL
+    if o.drop and Pabrik.Drop and wl and wl.On and not wl.FailStop
+        and os.clock() >= (Pabrik.DropOffUntil or 0) then
+        local c = invCount(242)
+        if c >= (wl.DropAt or 10) then
+            pabrikDropWL(o.live)
+            return "drop"
+        end
     end
 
     if o.phase == "panen" then
@@ -8978,7 +9008,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v7.0 | Tester",
+    Author = "v7.1 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -10297,58 +10327,66 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     -- Beli 1 World Lock Pack. Hasil: ok, pesan. Sukses HANYA kalau server
     -- membalas true dan gems berkurang tepat 20.000 (dari balasan server;
     -- cadangan: baca ulang state lokal).
+    -- Beli 1 World Lock Pack. Hasil: status, pesan.
+    -- status true  = sukses terverifikasi (WL terbaca +10)
+    -- status false = gagal keras (server menolak / hasil aneh) -> boleh FailStop
+    -- status nil   = gagal sementara (belum terhubung / data belum terbaca /
+    --                saldo server kurang) -> coba lagi nanti, JANGAN FailStop
     function Bonus.buyWL()
         local WL = Pabrik.WL
         if not (NetOk and type(Net) == "table" and type(Net.call) == "function") then
-            return false, "Belum terhubung ke game"
+            return nil, "Belum terhubung ke game"
         end
-        local gemsBefore = Stats.gemsNow and Stats.gemsNow()
-        if not gemsBefore then return false, "Gems belum terbaca" end
-        if gemsBefore < 20000 then return false, "Gems kurang dari harga pack (20.000)" end
-        if not (Refs.Inv and Refs.Inv.slots) then return false, "Inventori belum terbaca" end
+        -- saldo SERVER jadi patokan (tampilan gems lokal bisa beda dari server)
+        local okG, srv = netCall("GetGems")
+        local gemsBefore = (okG and tonumber(srv)) or (Stats.gemsNow and Stats.gemsNow())
+        if not gemsBefore then return nil, "Gems belum terbaca" end
+        if gemsBefore < 20000 then return nil, "Saldo server kurang dari harga pack (20.000)" end
+        if not (Refs.Inv and Refs.Inv.slots) then return nil, "Inventori belum terbaca" end
         local inv = {}
         for i, slot in ipairs(Refs.Inv.slots) do
             inv[i] = { id = slot.id, n = slot.n }
         end
         local outfit = wlFindOutfit()
-        if not outfit then return false, "Tabel outfit tidak ditemukan" end
+        if not outfit then return nil, "Tabel outfit tidak ditemukan" end
         local wlBefore = invCount(242)
         local ok, good, data = netCall("BuyItem", "wl_pack", inv, outfit)
         if not ok then return false, "Panggilan ke server error: " .. strip(good) end
         if good ~= true or type(data) ~= "table" then
             return false, "Server menolak pembelian"
         end
-        local serverGems = tonumber(data.gems)
-        if serverGems and serverGems == gemsBefore - 20000 then
-            setGems(serverGems)
-            WL.Bought += 10
-            return true, ("Beli WL sukses: gems %d -> %d, WL di tas %d"):format(gemsBefore, serverGems, invCount(242))
+        -- server menerima: samakan tampilan gems lokal ke saldo server
+        if tonumber(data.gems) then setGems(tonumber(data.gems)) end
+        -- verifikasi utama: WL di tas harus terbaca +10 (cek ulang s.d. 3 dtk).
+        -- Pemasukan gems di tengah proses tidak ikut campur — yang dicek WL.
+        for _ = 1, 6 do
+            if invCount(242) == wlBefore + 10 then
+                WL.Bought += 10
+                return true, ("Beli WL sukses: gems server %d -> %s, WL di tas %d")
+                    :format(gemsBefore, tostring(data.gems), wlBefore + 10)
+            end
+            task.wait(0.5)
         end
-        task.wait(1)
-        local g2 = Stats.gemsNow and Stats.gemsNow()
-        local w2 = invCount(242)
-        if g2 == gemsBefore - 20000 and w2 == wlBefore + 10 then
-            WL.Bought += 10
-            return true, ("Beli WL sukses: gems %d -> %d, WL di tas %d"):format(gemsBefore, g2, w2)
-        end
-        return false, ("Balasan server tidak cocok (gems balasan=%s, lokal=%s, WL=%d)")
-            :format(tostring(data.gems), tostring(g2), w2)
+        return false, ("Server bilang sukses tapi WL tidak bertambah (WL tetap %d)"):format(invCount(242))
     end
 
     function Bonus.wlTick()
         local WL = Pabrik.WL
         if WL.Busy or WL.FailStop then return end
+        if not NetOk then return end
         if DropTripActive or Pabrik.Traveling then return end
         WL.Busy = true
         local gems = Stats.gemsNow and Stats.gemsNow()
         if gems and gems >= WL.GemsAt then
             for _ = 1, 3 do
-                local okB, msg = Bonus.buyWL()
+                local st, msg = Bonus.buyWL()
                 WL.Text = msg
-                if not okB then
+                if st == false then
                     WL.FailStop = true
                     notify("Auto Beli WL berhenti", msg, 6)
                     break
+                elseif st == nil then
+                    break -- gagal sementara: diam, coba lagi tick berikutnya
                 end
                 notify("Auto Beli WL", msg, 4)
                 local g2 = Stats.gemsNow and Stats.gemsNow()
@@ -10379,11 +10417,11 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             return
         end
         WL.Busy = true
-        local okB, msg = Bonus.buyWL()
+        local st, msg = Bonus.buyWL()
         WL.Busy = false
         WL.Text = msg
-        if okB then WL.FailStop = false end
-        notify(okB and "TES BELI WL BERHASIL" or "TES BELI WL GAGAL", msg, 6)
+        if st == true then WL.FailStop = false end
+        notify(st == true and "TES BELI WL BERHASIL" or "TES BELI WL GAGAL", msg, 6)
     end
 
     task.spawn(function()
