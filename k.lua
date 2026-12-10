@@ -9008,7 +9008,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v7.2 | Tester",
+    Author = "v7.3 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -10342,24 +10342,20 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         return fallback
     end
 
-    -- Beli 1 World Lock Pack. Hasil: ok, pesan. Sukses HANYA kalau server
-    -- membalas true dan gems berkurang tepat 20.000 (dari balasan server;
-    -- cadangan: baca ulang state lokal).
     -- Beli 1 World Lock Pack. Hasil: status, pesan.
-    -- status true  = sukses terverifikasi (WL terbaca +10)
-    -- status false = gagal keras (server menolak / hasil aneh) -> boleh FailStop
+    -- status true  = sukses (WL terbaca +10, ATAU saldo server terbukti turun)
+    -- status false = gagal keras (server menolak / saldo tidak bergerak)
     -- status nil   = gagal sementara (belum terhubung / data belum terbaca /
-    --                saldo server kurang) -> coba lagi nanti, JANGAN FailStop
+    --                saldo kurang) -> coba lagi nanti, JANGAN FailStop
+    -- CATATAN v7.3 (bukti tes user v7.2): salinan inventori lokal TIDAK
+    -- langsung sinkron sesudah BuyItem — WL baru terbaca sesudah karakter
+    -- place/break. Verifikasi baca-ulang saja (v7.1/v7.2) memvonis pembelian
+    -- yang sebenarnya sukses sebagai gagal. Sekarang ada cek silang saldo.
     function Bonus.buyWL()
         local WL = Pabrik.WL
         if not (NetOk and type(Net) == "table" and type(Net.call) == "function") then
             return nil, "Belum terhubung ke game"
         end
-        -- saldo SERVER jadi patokan (tampilan gems lokal bisa beda dari server)
-        local okG, srv = netCall("GetGems")
-        local gemsBefore = (okG and tonumber(srv)) or (Stats.gemsNow and Stats.gemsNow())
-        if not gemsBefore then return nil, "Gems belum terbaca" end
-        if gemsBefore < 20000 then return nil, "Saldo server kurang dari harga pack (20.000)" end
         if not (Refs.Inv and Refs.Inv.slots) then return nil, "Inventori belum terbaca" end
         local inv = {}
         for i, slot in ipairs(Refs.Inv.slots) do
@@ -10367,17 +10363,20 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         end
         local outfit = wlFindOutfit()
         if not outfit then return nil, "Tabel outfit tidak ditemukan" end
+        -- saldo SERVER dibaca tepat sebelum kirim (jendela selisih sekecil mungkin)
+        local okG, srv = netCall("GetGems")
+        local gemsBefore = (okG and tonumber(srv)) or (Stats.gemsNow and Stats.gemsNow())
+        if not gemsBefore then return nil, "Gems belum terbaca" end
+        if gemsBefore < 20000 then return nil, "Saldo server kurang dari harga pack (20.000)" end
         local wlBefore = invCount(242)
         local ok, good, data = netCall("BuyItem", "wl_pack", inv, outfit)
         if not ok then return false, "Panggilan ke server error: " .. strip(good) end
         if good ~= true or type(data) ~= "table" then
             return false, "Server menolak pembelian"
         end
-        -- server menerima: samakan tampilan gems lokal ke saldo server
         if tonumber(data.gems) then setGems(tonumber(data.gems)) end
-        -- verifikasi utama: WL di tas harus terbaca +10 (cek ulang s.d. 3 dtk).
-        -- Pemasukan gems di tengah proses tidak ikut campur — yang dicek WL.
-        for _ = 1, 6 do
+        -- jalur cepat: WL terbaca +10 (salinan inventori sinkron pas aksi)
+        for _ = 1, 20 do
             if invCount(242) == wlBefore + 10 then
                 WL.Bought += 10
                 return true, ("Beli WL sukses: gems server %d -> %s, WL di tas %d")
@@ -10385,7 +10384,17 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             end
             task.wait(0.5)
         end
-        return false, ("Server bilang sukses tapi WL tidak bertambah (WL tetap %d)"):format(invCount(242))
+        -- jalur bukti saldo: salinan lokal belum sinkron BUKAN berarti gagal —
+        -- kalau saldo server terbukti turun seharga pack, pembelian SAH.
+        local okG2, srv2 = netCall("GetGems")
+        local gemsAfter = (okG2 and tonumber(srv2)) or tonumber(data.gems)
+        if gemsAfter and gemsAfter <= gemsBefore - 15000 then
+            WL.Bought += 10
+            return true, ("Beli WL sukses (saldo server %d -> %d; WL belum terbaca lokal, sinkron menyusul)")
+                :format(gemsBefore, gemsAfter)
+        end
+        return false, ("Server menerima tapi saldo tidak berkurang & WL tak terbaca (server %s -> %s, WL %d)")
+            :format(tostring(gemsBefore), tostring(gemsAfter), invCount(242))
     end
 
     local function wlTickBody()
