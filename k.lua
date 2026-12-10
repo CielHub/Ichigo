@@ -8959,7 +8959,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v5.9.9.17 | Tester",
+    Author = "v5.9.9.18 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -12632,17 +12632,18 @@ safe(function()
     })
 end)
 
--- v5.9.9.17: Diagnosa Shop v2 — spy 45 detik di field Net.call & World.call.
--- v1 (.16) CACAT: pencatatan jalan SEBELUM fungsi asli dan TIDAK di-pcall —
--- argumen tabel aneh dari shop bikin wrapper mati sebelum panggilan asli
--- sempat jalan (game menampilkan "Couldn't reach the server"). v2: SEMUA
--- pencatatan diisolasi pcall terpisah; fungsi asli SELALU jalan tepat 1x
--- dengan argumen & hasil apa adanya. Ditambah pemantau pasif gems/WL tiap
--- 0,25 dtk dan pindaian statis kandidat fungsi shop di akhir laporan.
+-- v5.9.9.18: Diagnosa Shop v3 — format beli SUDAH ketemu dari spy v2 (.17):
+-- Net.call("BuyItem", "wl_pack", <arg3>, <arg4>) -> true, {items, gems,
+-- rolled=false}; gems -20.000, WL +10. arg3 diduga snapshot inventori,
+-- arg4 = {back, face, shirt, hair} outfit yang dipakai. v3 TIDAK perlu
+-- beli: (1) dump Refs.Inv.slots apa adanya buat pembanding arg3, (2) scan
+-- getgc nyari tabel berkunci back/face/shirt/hair buat sumber arg4,
+-- (3) spy 45 dtk tetap dipasang dengan serialisasi DALAM khusus BuyItem
+-- sebagai cadangan. Semua pencatatan tetap terisolasi pcall (pelajaran .16).
 safe(function()
     Box.ConnMain:Button({
         Title = "Diagnosa Shop",
-        Desc = "Rekam panggilan Net/World 45 detik (v2 aman): beli 1 pack manual, laporan tersalin otomatis",
+        Desc = "Diagnosa Shop v3: dump inventori + cari tabel outfit + spy BuyItem 45 dtk (beli TIDAK wajib)",
         Callback = function()
             if State.ShopSpy then
                 notify("Diagnosa Shop", "Spy sedang merekam, tunggu sampai selesai", 3)
@@ -12678,33 +12679,107 @@ safe(function()
                 end
                 return tv
             end
+            local function deepSer(v, depth, seen)
+                local tv = typeof(v)
+                if tv == "string" then
+                    if #v > 80 then return '"' .. string.sub(v, 1, 80) .. '~"' end
+                    return '"' .. v .. '"'
+                elseif tv == "number" or tv == "boolean" or v == nil then
+                    return tostring(v)
+                elseif tv == "table" then
+                    if (depth or 0) >= 4 then return "table{...}" end
+                    seen = seen or {}
+                    if seen[v] then return "table(cycle)" end
+                    seen[v] = true
+                    local parts, n = {}, 0
+                    for k, x in pairs(v) do
+                        n += 1
+                        if n > 40 then
+                            parts[#parts + 1] = ".."
+                            break
+                        end
+                        parts[#parts + 1] = tostring(k) .. "=" .. deepSer(x, (depth or 0) + 1, seen)
+                    end
+                    seen[v] = nil
+                    return "{" .. table.concat(parts, ", ") .. "}"
+                end
+                return tv
+            end
             local function pack(...)
                 return { n = select("#", ...), ... }
             end
+            add("== Diagnosa Shop v3 | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
+            -- (1) dump inventori: kandidat sumber arg3
+            pcall(function()
+                add("-- Refs.Inv.slots (kandidat arg3) --")
+                if Refs.Inv and Refs.Inv.slots then
+                    local keys = {}
+                    for k in pairs(Refs.Inv) do keys[#keys + 1] = tostring(k) end
+                    table.sort(keys)
+                    add("kunci Refs.Inv: " .. table.concat(keys, ", "))
+                    add("jumlah slot: " .. #Refs.Inv.slots)
+                    for i, slot in ipairs(Refs.Inv.slots) do
+                        if i > 120 then
+                            add("  ... (dipotong di 120)")
+                            break
+                        end
+                        local okS, s = pcall(deepSer, slot, 0)
+                        add("  slot[" .. i .. "] = " .. (okS and s or "table(?)"))
+                    end
+                else
+                    add("Refs.Inv / slots tidak ada")
+                end
+            end)
+            -- (2) scan tabel outfit: kandidat sumber arg4 {back, face, shirt, hair}
+            pcall(function()
+                add("-- scan tabel outfit {back, face, shirt, hair} --")
+                if not getgc then
+                    add("getgc tidak ada")
+                    return
+                end
+                local found, scanned = 0, 0
+                for _, v in ipairs(getgc(true)) do
+                    scanned += 1
+                    if scanned % 3000 == 0 then task.wait() end
+                    if type(v) == "table" then
+                        local b, f, s, h = rawget(v, "back"), rawget(v, "face"), rawget(v, "shirt"), rawget(v, "hair")
+                        if type(b) == "number" and type(f) == "number" and type(s) == "number" and type(h) == "number" then
+                            found += 1
+                            if found <= 3 then
+                                local okS, str = pcall(deepSer, v, 0)
+                                add("OUTFIT#" .. found .. " = " .. (okS and str or "table(?)"))
+                            end
+                        end
+                    end
+                end
+                add("tabel outfit lengkap ditemukan: " .. found)
+            end)
+            -- (3) spy BuyItem serialisasi dalam (isolasi pcall, pola v2)
             local logged, dropped = 0, 0
-            local function logCall(name, args)
-                if logged >= 60 then
+            local function logCall(name, args, deep)
+                if logged >= 80 then
                     dropped += 1
                     return
                 end
                 logged += 1
                 local parts = {}
-                for i = 1, args.n do parts[#parts + 1] = ser(args[i]) end
+                for i = 1, args.n do parts[#parts + 1] = deep and deepSer(args[i], 0) or ser(args[i]) end
                 add(("  [%5.1f] %s(%s)"):format(os.clock() - t0, name, table.concat(parts, ", ")))
             end
-            local function logRes(name, res)
-                if logged > 60 then return end
+            local function logRes(name, res, deep)
+                if logged > 80 then return end
                 local parts = {}
-                for i = 2, res.n do parts[#parts + 1] = ser(res[i]) end
+                for i = 2, res.n do parts[#parts + 1] = deep and deepSer(res[i], 0) or ser(res[i]) end
                 add("        -> ok " .. table.concat(parts, ", "))
             end
             local function wrapCall(orig, name)
                 return function(...)
                     local args = pack(...)
-                    pcall(logCall, name, args) -- log TIDAK BOLEH mengganggu panggilan asli
+                    local deep = args[1] == "BuyItem"
+                    pcall(logCall, name, args, deep) -- log TIDAK BOLEH mengganggu panggilan asli
                     local res = pack(pcall(orig, unpackFn(args, 1, args.n)))
                     if res[1] then
-                        pcall(logRes, name, res)
+                        pcall(logRes, name, res, deep)
                         return unpackFn(res, 2, res.n)
                     end
                     pcall(function() add("        -> ERR " .. ser(res[2])) end)
@@ -12720,11 +12795,8 @@ safe(function()
             end
             local gems0 = (Stats.gemsNow and Stats.gemsNow()) or nil
             local wl0 = invCount(242)
-            add("== Diagnosa Shop v2 | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
-            add("MULAI: gems=" .. tostring(gems0) .. " | World Lock (242)=" .. wl0
-                .. " | World.call " .. (type(origWorldCall) == "function" and "ikut direkam" or "tidak ada"))
-            notify("Diagnosa Shop", "Spy AKTIF 45 detik: beli World Lock Pack manual SEKARANG", 5)
-            -- pemantau pasif: catat setiap perubahan gems / WL selama jendela spy
+            add("MULAI SPY: gems=" .. tostring(gems0) .. " | World Lock (242)=" .. wl0)
+            notify("Diagnosa Shop", "Dump state terekam. Spy BuyItem aktif 45 dtk (beli TIDAK wajib)", 5)
             local lastG, lastW = gems0, wl0
             task.spawn(function()
                 while State.ShopSpy do
@@ -12751,54 +12823,6 @@ safe(function()
                 add(("SELESAI: gems=%s (%s) | World Lock=%d (%+d) | tercatat=%d panggilan%s"):format(
                     tostring(gems1), dg and ("%+d"):format(dg) or "?", wl1, wl1 - wl0, logged,
                     dropped > 0 and (", " .. dropped .. " terlewat batas log") or ""))
-                -- pindaian statis cadangan: kandidat fungsi shop dari konstanta kata
-                pcall(function()
-                    if not (getgc and getconsts) then return end
-                    add("-- kandidat fungsi shop (konstanta: buy/shop/pack) --")
-                    local function fnHead(fn)
-                        local name, srcs, np = "?", "?", "?"
-                        pcall(function() name = debug.info(fn, "n") end)
-                        pcall(function() srcs = debug.info(fn, "s") end)
-                        pcall(function() np = select(1, debug.info(fn, "a")) end)
-                        return ("name=%s params=%s src=%s"):format(tostring(name), tostring(np), string.sub(tostring(srcs), 1, 70))
-                    end
-                    local cands, scanned = {}, 0
-                    for _, v in ipairs(getgc(true)) do
-                        scanned += 1
-                        if scanned % 3000 == 0 then task.wait() end
-                        if type(v) == "function" then
-                            local ok, cs = pcall(getconsts, v)
-                            if ok and type(cs) == "table" then
-                                local hits, strs = {}, {}
-                                for _, c in pairs(cs) do
-                                    if type(c) == "string" then
-                                        local lc = string.lower(c)
-                                        for _, kw in ipairs({ "buy", "shop", "pack" }) do
-                                            if string.find(lc, kw, 1, true) then hits[kw] = true end
-                                        end
-                                        if #strs < 24 and (string.find(lc, "buy", 1, true) or string.find(lc, "shop", 1, true)
-                                            or string.find(lc, "pack", 1, true) or string.find(lc, "lock", 1, true)
-                                            or string.find(lc, "gem", 1, true) or string.find(lc, "price", 1, true)) then
-                                            strs[#strs + 1] = c
-                                        end
-                                    end
-                                end
-                                local nh = 0
-                                for _ in pairs(hits) do nh += 1 end
-                                if nh >= 1 and #strs > 0 then
-                                    cands[#cands + 1] = { fn = v, nh = nh, strs = strs }
-                                end
-                            end
-                        end
-                    end
-                    table.sort(cands, function(a, b) return a.nh > b.nh end)
-                    if #cands == 0 then add("tidak ada kandidat") end
-                    for i = 1, math.min(4, #cands) do
-                        local c = cands[i]
-                        add(("S%d skor=%d %s"):format(i, c.nh, fnHead(c.fn)))
-                        add("  consts: " .. table.concat(c.strs, " | "))
-                    end
-                end)
                 local text = table.concat(L, "\n")
                 print(text)
                 local okc = false
