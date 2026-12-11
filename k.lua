@@ -1245,6 +1245,7 @@ local Hook = {
     Rejoin = true,    -- terlempar / masuk lagi
     Pabrik = true,    -- pabrik drop / lahan selesai / berhenti
     ReportMin = 0,    -- laporan statistik tiap X menit (0 = mati)
+    ScanMin = 0,      -- laporan Growscan (floating items) tiap X menit (0 = mati)
     Queue = {},
     LastFull = {},
     Status = "-",
@@ -9008,7 +9009,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v7.3 | Tester",
+    Author = "v7.4 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -10721,6 +10722,46 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         end
         return counts, total, piles
     end
+
+    -- v7.4: laporan floating items buat webhook Discord (permintaan user:
+    -- tahu jumlah WL melayang + nama world + ID karakter dari Discord).
+    function Scan.floatingReport()
+        local counts = scanFloating()
+        local lines = {
+            "Laporan Growscan",
+            "World: " .. tostring(Guard.worldName()),
+            ("Karakter: %s (ID %s)"):format(LocalPlayer.Name, tostring(LocalPlayer.UserId)),
+        }
+        if not counts then
+            lines[#lines + 1] = "Floating items: data belum terbaca"
+            return table.concat(lines, "\n")
+        end
+        lines[#lines + 1] = "World Lock melayang: x" .. fmtNum(counts[242] or 0)
+        local arr = {}
+        for id, n in pairs(counts) do arr[#arr + 1] = { id = id, n = n } end
+        table.sort(arr, function(a, b) return a.n > b.n end)
+        lines[#lines + 1] = "Floating items:"
+        for i = 1, math.min(15, #arr) do
+            lines[#lines + 1] = ("• %s x%s"):format(itemName(arr[i].id), fmtNum(arr[i].n))
+        end
+        if #arr > 15 then lines[#lines + 1] = ("…+%d item lain"):format(#arr - 15) end
+        if #arr == 0 then lines[#lines + 1] = "• (kosong)" end
+        return table.concat(lines, "\n")
+    end
+
+    task.spawn(function()
+        local lastScan = os.clock()
+        while alive() do
+            if Hook.ScanMin > 0 and os.clock() - lastScan >= Hook.ScanMin * 60 then
+                lastScan = os.clock()
+                local okR, txt = pcall(Scan.floatingReport)
+                if okR and txt then Hook.send("report", txt) end
+            elseif Hook.ScanMin <= 0 then
+                lastScan = os.clock()
+            end
+            task.wait(1)
+        end
+    end)
 
     local function scanBlocks()
         local w = Refs.World
@@ -12549,7 +12590,7 @@ do (function()
 end)() end
 
 Config.add("Reconnect", Rejoin, { "On", "World", "Server", "DelaySec", "ScriptUrl", "Keep", "Target" })
-Config.add("Discord", Hook, { "On", "Url", "Penjaga", "Stop", "Full", "Bonus", "Rejoin", "Pabrik", "ReportMin" })
+Config.add("Discord", Hook, { "On", "Url", "Penjaga", "Stop", "Full", "Bonus", "Rejoin", "Pabrik", "ReportMin", "ScanMin" })
 
 -- ===== TAB: TITIK DROP (dipakai Pabrik, Farmer, Auto Farm) =====
 do (function()
@@ -13424,7 +13465,11 @@ do (function()
                 Hook.On = true
                 Hook.send("test", "Tes notifikasi dari AmbaHub")
                 Hook.On = was
-                notify("Discord", "Pesan tes masuk antrian", 3)
+                if was then
+                    notify("Discord", "Pesan tes masuk antrian", 3)
+                else
+                    notify("Discord", "Tes terkirim, tapi toggle Notifikasi Discord masih OFF — kabar kejadian tidak akan terkirim", 5)
+                end
             end,
         })
     end)
@@ -13435,6 +13480,33 @@ do (function()
         Min = 0, Max = 180, Step = 5, Default = Hook.ReportMin,
         Callback = function(v) Hook.ReportMin = math.floor(v) end,
     })
+
+    addNumber(dMain, {
+        Title = "Laporan Growscan (menit)",
+        Desc = "Kirim floating items + WL melayang + nama world tiap X menit. 0 = mati",
+        Min = 0, Max = 180, Step = 5, Default = Hook.ScanMin,
+        Callback = function(v) Hook.ScanMin = math.floor(v) end,
+    })
+
+    safe(function()
+        dMain:Button({
+            Title = "Kirim Growscan sekarang",
+            Desc = "Kirim laporan floating items ke Discord saat ini juga",
+            Callback = function()
+                if not (Hook.On and Hook.valid(Hook.Url)) then
+                    notify("Discord", "Aktifkan webhook Discord dulu", 3)
+                    return
+                end
+                local okR, txt = pcall(Scan.floatingReport)
+                if okR and txt then
+                    Hook.send("report", txt)
+                    notify("Discord", "Laporan Growscan masuk antrian", 3)
+                else
+                    notify("Discord", "Gagal membaca floating items", 3)
+                end
+            end,
+        })
+    end)
 
     for _, item in ipairs({
         { "Penjaga", "Mod / Dev / pemain masuk world" },
