@@ -256,9 +256,10 @@ local Guard = {
     Blacklist = "Sameyox, SAMSS, 11954620153, Gleanzss, FRISC, 3322094182, CS_indominus", -- username Roblox / nama Growlock / UserId, pisah koma
     BlackWaitSec = 120,        -- jeda aman sesudah blacklist hilang dari server sebelum masuk lagi
     Whitelist = "CS_indominus", -- pengecualian mode siapa pun: username / nama Growlock / UserId, pisah koma
-    SafeWaitUntil = 0,          -- jeda aman minimum sebelum masuk lagi (episode blacklist / orang asing)
-    BlackSeen = false,         -- episode keluar ini karena blacklist
-    BlackClearAt = nil,        -- kapan server pertama kali bersih dari blacklist
+    WaitIds = {},               -- UserId pemicu keluar yang ditunggu pergi dari server
+    WaitNames = {},             -- label pemicu per UserId (buat status)
+    ForceWait = false,          -- episode ini pakai jeda aman sesudah pemicu pergi
+    ClearAt = nil,              -- kapan pemicu terakhir hilang dari server
     Mode = "idle",             -- idle | pause | away | out | back
     Allow = {},                -- pemain biasa yang sudah ada saat Penjaga dinyalakan (diabaikan)
     Alerted = {},              -- sudah diberi peringatan
@@ -9015,7 +9016,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.2.4 | Tester",
+    Author = "v8.2.5 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9759,6 +9760,61 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Auto.releaseInput()
     end
 
+    -- Layar picker/lobby lagi tampil? (tombol Enter World kelihatan)
+    -- Deteksi lobby lama tidak cocok game v601 (inLobby=false padahal layar
+    -- picker tampil, diagnosa 12 Des), jadi lihat layarnya langsung.
+    local function pickerShown()
+        local cached = Guard.PickerGui
+        if cached and cached.Parent then
+            local d = cached
+            while d and d ~= LocalPlayer do
+                if d:IsA("ScreenGui") and not d.Enabled then return false end
+                if d:IsA("GuiObject") and not d.Visible then return false end
+                d = d.Parent
+            end
+            return true
+        end
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not pg then return false end
+        for _, d in ipairs(pg:GetDescendants()) do
+            if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible
+                and (d.Text == "Enter World" or d.Text == "Active Worlds:") then
+                Guard.PickerGui = d
+                return true
+            end
+        end
+        return false
+    end
+    Guard.pickerShown = pickerShown
+
+    -- Tombol Back di layar picker: menekannya otomatis masuk lagi ke world
+    -- asal (keterangan user 12 Des), jadi itu jalan masuk lagi yang utama.
+    local function findBackButton()
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        if not pg then return nil end
+        for _, d in ipairs(pg:GetDescendants()) do
+            if d:IsA("TextButton") and d.Visible and d.Text == "Back" then
+                return d
+            end
+        end
+        return nil
+    end
+
+    local function fireButton(btn)
+        if not getconnections then return false end
+        local fired = false
+        for _, sig in ipairs({ btn.MouseButton1Down, btn.MouseButton1Up,
+            btn.MouseButton1Click, btn.Activated }) do
+            local okC, cs = pcall(getconnections, sig)
+            if okC and type(cs) == "table" then
+                for _, c in ipairs(cs) do
+                    if pcall(function() c:Fire() end) then fired = true end
+                end
+            end
+        end
+        return fired
+    end
+
     -- Tabel menu saudara yang masih punya openPicker (munculnya kadang-kadang,
     -- diagnosa 12 Des: sekali 0, sekali 1) -- cadangan saja.
     local function pickerTable()
@@ -9789,6 +9845,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         local fg0 = w and rawget(w, "fg")
         local name0 = worldName()
         local function outNow()
+            if pickerShown() then return true end
             if Guard.inLobby then
                 local okL, inL = pcall(Guard.inLobby)
                 if okL and inL then return true end
@@ -9834,8 +9891,9 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         local function snap(tag)
             local fg = Refs.World and rawget(Refs.World, "fg")
             local okL, inL = pcall(function() return Guard.inLobby and Guard.inLobby() end)
-            add(("[%s] world='%s' fg=%s pemainDiWorld=%d inLobby=%s"):format(
-                tag, worldName(), typeof(fg), #playersHere(), tostring(okL and inL)))
+            add(("[%s] world='%s' fg=%s pemainDiWorld=%d inLobby=%s picker=%s"):format(
+                tag, worldName(), typeof(fg), #playersHere(), tostring(okL and inL),
+                tostring(pickerShown())))
         end
         local function dumpKeys(tag, t, onlyFn)
             if type(t) ~= "table" then
@@ -9940,6 +9998,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         end
         add("-- teks exit/leave/lobby di layar --")
         for _, h in ipairs(hits) do add(h) end
+        local name0 = worldName()
         snap("awal")
         local cb = Refs.Menu and rawget(Refs.Menu, "callbacks")
         if type(cb) == "table" and type(rawget(cb, "leave")) == "function" then
@@ -9962,6 +10021,13 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             task.wait(1.5)
             snap("sesudah LeaveWorld")
         end
+        local back = findBackButton()
+        add("tombol Back ketemu: " .. tostring(back ~= nil))
+        if back then
+            add("fire Back -> " .. tostring(fireButton(back)))
+            task.wait(2)
+            snap("sesudah Back")
+        end
         local text = table.concat(L, "\n")
         print(text)
         local okc = false
@@ -9969,30 +10035,58 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         notify("Diagnosa Keluar", okc and "Laporan disalin ke clipboard" or "setclipboard tidak ada, lihat console", 5)
     end
 
-    -- Masuk world lewat menu game (sama seperti ketik nama world lalu Enter)
+    -- Masuk world. Handler enter bawaan game dulu (tampilan ikut pindah,
+    -- kayak klik Enter World manual); World.enter cuma masukin karakter di
+    -- server, tampilan nyangkut di lobby (laporan user 12 Des).
     local function enterWorld(name)
         local w = Refs.World
         if not w or name == "" then return false, "nama world tidak diketahui" end
         local already = worldName() == name
         local oldFg = rawget(w, "fg")
+        local wasPicker = pickerShown()
+        local function inNow()
+            if rawget(w, "fg") ~= oldFg then return true end
+            if wasPicker and not pickerShown() then return true end
+            return false
+        end
+        local tried = false
+        if wasPicker then
+            local back = findBackButton()
+            if back and fireButton(back) then
+                tried = true
+                local t0 = os.clock()
+                while alive() and os.clock() - t0 < 3 do
+                    if inNow() then return true end
+                    task.wait(0.25)
+                end
+            end
+        end
+        local cb = Refs.Menu and rawget(Refs.Menu, "callbacks")
+        if type(cb) == "table" and type(rawget(cb, "enter")) == "function" then
+            tried = true
+            pcall(rawget(cb, "enter"), name)
+            local t0 = os.clock()
+            while alive() and os.clock() - t0 < 3 do
+                if inNow() then return true end
+                task.wait(0.25)
+            end
+        end
         local m = Refs.Menu
         if m and type(rawget(m, "enter")) == "function" then
+            tried = true
             pcall(m.enter, name)
         elseif type(rawget(w, "enter")) == "function" then
+            tried = true
             local ok, res, msg = pcall(w.enter, name)
-            if ok and not res then return false, strip(msg) end
-        else
-            return false, "fungsi masuk world tidak ketemu"
+            if ok and not res and not wasPicker then return false, strip(msg) end
         end
-        -- berhasil kalau data world sudah diganti yang baru; kalau dari awal
-        -- sudah di world itu (keluar sebelumnya cuma membuka menu), fg memang
-        -- tidak berubah -- itu tetap dihitung berhasil, bukan gagal berulang.
+        if not tried then return false, "fungsi masuk world tidak ketemu" end
         local t0 = os.clock()
         while alive() and os.clock() - t0 < (already and 2 or 8) do
-            if rawget(w, "fg") ~= oldFg then return true end
+            if inNow() then return true end
             task.wait(0.25)
         end
-        if already and worldName() == name then return true end
+        if already and not wasPicker and worldName() == name then return true end
         return false, "world penuh / dikunci / gagal"
     end
 
@@ -10109,9 +10203,15 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Guard.Token += 1
         stopAll()
         Guard.CalmAt = nil
-        Guard.BlackSeen = black
-        Guard.BlackClearAt = nil
-        Guard.SafeWaitUntil = (black or anyone) and (os.clock() + Guard.BlackWaitSec) or 0
+        Guard.ForceWait = black or anyone
+        Guard.ClearAt = nil
+        Guard.WaitIds, Guard.WaitNames = {}, {}
+        if Guard.ForceWait then
+            for _, p in ipairs(fresh) do
+                Guard.WaitIds[p.id] = true
+                Guard.WaitNames[p.id] = label(p)
+            end
+        end
         if black or anyone or Guard.Leave then
             goAway()
             if Guard.Mode == "away" then
@@ -10147,12 +10247,16 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             if not seen[p.id] then th[#th + 1] = p end
         end
         if #th > 0 then
-            local black = false
+            local forced = false
             for _, p in ipairs(th) do
                 Guard.Alerted[p.id] = true
-                if p.black then black = true end
+                if p.black or p.anyone then
+                    forced = true
+                    Guard.WaitIds[p.id] = true
+                    Guard.WaitNames[p.id] = label(p)
+                end
             end
-            if black then Guard.BlackSeen, Guard.BlackClearAt = true, nil end
+            if forced then Guard.ForceWait, Guard.ClearAt = true, nil end
             notify("Penjaga", "Masih ada " .. names(th) .. ". Keluar lagi", 5)
             goAway()
             return
@@ -10207,18 +10311,31 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
                 Guard.Status = "Sudah keluar world (lanjut otomatis mati)"
                 return
             end
-            local srvBlack = serverBlacklist()
-            if #srvBlack > 0 then
-                Guard.BlackSeen = true
-                Guard.BlackClearAt = nil
-                Guard.Status = "Di luar world. " .. names(srvBlack) .. " masih di server, nunggu pergi"
-                return
+            -- tunggu pemicu keluar benar-benar hilang dari server dulu;
+            -- hitung mundur jeda aman baru mulai sesudah itu (laporan user
+            -- 12 Des: hitung mundur jalan terus walau orangnya masih ada).
+            if Guard.ForceWait then
+                local present = {}
+                for _, plr in ipairs(Players:GetPlayers()) do
+                    if Guard.WaitIds[plr.UserId] then
+                        present[#present + 1] = Guard.WaitNames[plr.UserId] or plr.Name
+                    end
+                end
+                for _, p in ipairs(serverBlacklist()) do
+                    if not Guard.WaitIds[p.id] then
+                        present[#present + 1] = label(p)
+                    end
+                end
+                if #present > 0 then
+                    Guard.ClearAt = nil
+                    Guard.Status = "Di luar world. " .. table.concat(present, ", ")
+                        .. " masih di server, nunggu pergi"
+                    return
+                end
+                if Guard.ClearAt == nil then Guard.ClearAt = now end
             end
-            if Guard.BlackSeen and Guard.BlackClearAt == nil then
-                Guard.BlackClearAt = now -- dia baru saja hilang dari server
-            end
-            local safeLeft = Guard.BlackSeen and ((Guard.BlackClearAt + Guard.BlackWaitSec) - now) or 0
-            local left = math.max(Guard.BackAt - now, safeLeft, Guard.SafeWaitUntil - now)
+            local safeLeft = Guard.ForceWait and ((Guard.ClearAt + Guard.BlackWaitSec) - now) or 0
+            local left = math.max(Guard.BackAt - now, safeLeft)
             if left > 0 then
                 Guard.Status = ("Di luar world. Masuk lagi ke %s dalam %d detik (jeda aman)"):format(name, math.ceil(left))
                 return
@@ -10310,8 +10427,8 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Guard.Token += 1
         Auto.stopWalk()
         Guard.Mode, Guard.Saved, Guard.CalmAt, Guard.BackText = "idle", nil, nil, nil
-        Guard.BlackSeen, Guard.BlackClearAt = false, nil
-        Guard.SafeWaitUntil = 0
+        Guard.ForceWait, Guard.ClearAt = false, nil
+        Guard.WaitIds, Guard.WaitNames = {}, {}
         table.clear(Guard.Alerted)
         table.clear(Guard.Allow)
         if on then
