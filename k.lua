@@ -253,7 +253,10 @@ local Guard = {
     AutoBack = true,           -- lanjut lagi setelah aman
     BackSec = 60,              -- (keluar world) tunggu sebelum masuk lagi
     CalmSec = 5,               -- (diam) tunggu sepi dulu sebelum lanjut
-    Blacklist = "Sameyox, SAMSS, 11954620153, CS_indominus", -- username Roblox / nama Growlock / UserId, pisah koma
+    Blacklist = "Sameyox, SAMSS, 11954620153, Gleanzss, FRISC, 3322094182, CS_indominus", -- username Roblox / nama Growlock / UserId, pisah koma
+    BlackWaitSec = 120,        -- jeda aman sesudah blacklist hilang dari server sebelum masuk lagi
+    BlackSeen = false,         -- episode keluar ini karena blacklist
+    BlackClearAt = nil,        -- kapan server pertama kali bersih dari blacklist
     Mode = "idle",             -- idle | pause | away | out | back
     Allow = {},                -- pemain biasa yang sudah ada saat Penjaga dinyalakan (diabaikan)
     Alerted = {},              -- sudah diberi peringatan
@@ -9010,7 +9013,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.0 | Tester",
+    Author = "v8.1 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9883,6 +9886,8 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Guard.Token += 1
         stopAll()
         Guard.CalmAt = nil
+        Guard.BlackSeen = black
+        Guard.BlackClearAt = nil
         if black or Guard.Leave then
             goAway()
             if Guard.Mode == "away" then
@@ -9958,12 +9963,18 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             end
             local srvBlack = serverBlacklist()
             if #srvBlack > 0 then
+                Guard.BlackSeen = true
+                Guard.BlackClearAt = nil
                 Guard.Status = "Di luar world. " .. names(srvBlack) .. " masih di server, nunggu pergi"
                 return
             end
-            local left = Guard.BackAt - now
+            if Guard.BlackSeen and Guard.BlackClearAt == nil then
+                Guard.BlackClearAt = now -- dia baru saja hilang dari server
+            end
+            local safeLeft = Guard.BlackSeen and ((Guard.BlackClearAt + Guard.BlackWaitSec) - now) or 0
+            local left = math.max(Guard.BackAt - now, safeLeft)
             if left > 0 then
-                Guard.Status = ("Di luar world. Masuk lagi ke %s dalam %d detik"):format(name, math.ceil(left))
+                Guard.Status = ("Di luar world. Server aman, masuk lagi ke %s dalam %d detik"):format(name, math.ceil(left))
                 return
             end
             Guard.Status = "Masuk lagi ke " .. name .. "..."
@@ -10053,6 +10064,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Guard.Token += 1
         Auto.stopWalk()
         Guard.Mode, Guard.Saved, Guard.CalmAt, Guard.BackText = "idle", nil, nil, nil
+        Guard.BlackSeen, Guard.BlackClearAt = false, nil
         table.clear(Guard.Alerted)
         table.clear(Guard.Allow)
         if on then
@@ -10103,7 +10115,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     end)
 end)() end
 
-Config.add("Penjaga", Guard, { "On", "Who", "StopAll", "Leave", "AutoBack", "BackSec", "CalmSec", "Blacklist" }, { On = true })
+Config.add("Penjaga", Guard, { "On", "Who", "StopAll", "Leave", "AutoBack", "BackSec", "CalmSec", "Blacklist", "BlackWaitSec" }, { On = true })
 
 -- ===== TAB: PENJAGA =====
 do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
@@ -10191,6 +10203,13 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             end,
         })
     end)
+
+    addNumber(gBlack, {
+        Title = "Jeda aman sesudah blacklist pergi (detik)",
+        Desc = "Sesudah dia hilang dari server, tunggu dulu sebelum masuk lagi biar tidak mencurigakan",
+        Min = 0, Max = 600, Step = 10, Default = Guard.BlackWaitSec,
+        Callback = function(v) Guard.BlackWaitSec = math.floor(v) end,
+    })
 
     safe(function()
         gMore:Button({
