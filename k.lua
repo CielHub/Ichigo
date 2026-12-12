@@ -9015,7 +9015,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.2.3 | Tester",
+    Author = "v8.2.4 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9759,12 +9759,30 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Auto.releaseInput()
     end
 
-    -- Keluar world. Urutan dari bukti tes user 12 Des:
-    --  - menu picker dulu (v8.0 terbukti keluar-masuk; tampilan pindah ke menu)
-    --  - LeaveWorld cadangan: karakter memang keluar, tapi tampilan client
-    --    tidak ikut pindah (masih menampilkan world lama) dan sesudahnya
-    --    openPicker error -- jadi jangan LeaveWorld duluan.
-    -- Verifikasi keluar: data world berubah ATAU terdeteksi di lobby.
+    -- Tabel menu saudara yang masih punya openPicker (munculnya kadang-kadang,
+    -- diagnosa 12 Des: sekali 0, sekali 1) -- cadangan saja.
+    local function pickerTable()
+        if Guard.PickerRef and type(rawget(Guard.PickerRef, "openPicker")) == "function" then
+            return Guard.PickerRef
+        end
+        if not getgc then return nil end
+        for _, v in ipairs(getgc(true)) do
+            if type(v) == "table" and type(rawget(v, "openPicker")) == "function"
+                and type(rawget(v, "openBackpack")) == "function" then
+                Guard.PickerRef = v
+                return v
+            end
+        end
+        return nil
+    end
+
+    -- Keluar world. Urutan dari bukti diagnosa 12 Des (game v601):
+    --  1) Menu.callbacks.leave -- handler Exit bawaan game, karakter keluar
+    --     DAN tampilan pindah ke layar picker/lobby kayak Exit manual.
+    --  2) openPicker tabel menu saudara (kalau lagi ada).
+    --  3) World.call("LeaveWorld") -- karakter keluar server-side saja,
+    --     tampilan client nyangkut di world lama. Cadangan terakhir.
+    -- Verifikasi keluar: terdeteksi di lobby ATAU data world berubah.
     -- return: ok (salah satu cara berhasil dijalankan), terverifikasiKeluar
     local function leaveWorld()
         local w = Refs.World
@@ -9787,8 +9805,16 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             return outNow()
         end
         local ran = false
-        local m = Refs.Menu
-        if m and type(rawget(m, "openPicker")) == "function" and pcall(m.openPicker) then
+        local cb = Refs.Menu and rawget(Refs.Menu, "callbacks")
+        if type(cb) == "table" and type(rawget(cb, "leave")) == "function" then
+            local leaveFn = rawget(cb, "leave")
+            if pcall(leaveFn) or pcall(leaveFn, cb) then
+                ran = true
+                if waitOut() then return true, true end
+            end
+        end
+        local pt = pickerTable()
+        if pt and pcall(rawget(pt, "openPicker")) then
             ran = true
             if waitOut() then return true, true end
         end
@@ -9915,10 +9941,17 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         add("-- teks exit/leave/lobby di layar --")
         for _, h in ipairs(hits) do add(h) end
         snap("awal")
-        local m = Refs.Menu
-        if m and type(rawget(m, "openPicker")) == "function" then
-            local ok, err = pcall(m.openPicker)
-            add("openPicker -> ok=" .. tostring(ok) .. (ok and "" or (" err=" .. tostring(err))))
+        local cb = Refs.Menu and rawget(Refs.Menu, "callbacks")
+        if type(cb) == "table" and type(rawget(cb, "leave")) == "function" then
+            local ok, err = pcall(rawget(cb, "leave"))
+            add("callbacks.leave -> ok=" .. tostring(ok) .. (ok and "" or (" err=" .. tostring(err))))
+            task.wait(1.5)
+            snap("sesudah callbacks.leave")
+        end
+        local pt = pickerTable()
+        if pt then
+            local ok, err = pcall(rawget(pt, "openPicker"))
+            add("openPicker (tabel saudara) -> ok=" .. tostring(ok) .. (ok and "" or (" err=" .. tostring(err))))
             task.wait(1.5)
             snap("sesudah picker")
         end
