@@ -247,7 +247,7 @@ local Pabrik = {
 
 local Guard = {
     On = false,
-    Who = "Staff (Mod/Dev)",   -- "Staff (Mod/Dev)" | "Semua pemain"
+    Who = "Staff (Mod/Dev)",   -- "Staff (Mod/Dev)" | "Semua pemain" | "Siapa pun yang masuk"
     StopAll = true,            -- diam semua aktivitas
     Leave = false,             -- keluar world
     AutoBack = true,           -- lanjut lagi setelah aman
@@ -255,6 +255,8 @@ local Guard = {
     CalmSec = 5,               -- (diam) tunggu sepi dulu sebelum lanjut
     Blacklist = "Sameyox, SAMSS, 11954620153, Gleanzss, FRISC, 3322094182, CS_indominus", -- username Roblox / nama Growlock / UserId, pisah koma
     BlackWaitSec = 120,        -- jeda aman sesudah blacklist hilang dari server sebelum masuk lagi
+    Whitelist = "CS_indominus", -- pengecualian mode siapa pun: username / nama Growlock / UserId, pisah koma
+    SafeWaitUntil = 0,          -- jeda aman minimum sebelum masuk lagi (episode blacklist / orang asing)
     BlackSeen = false,         -- episode keluar ini karena blacklist
     BlackClearAt = nil,        -- kapan server pertama kali bersih dari blacklist
     Mode = "idle",             -- idle | pause | away | out | back
@@ -9013,7 +9015,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.1 | Tester",
+    Author = "v8.2 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9619,14 +9621,17 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     -- nama Growlock, atau UserId. Deteksi level server: pemain yang lagi di
     -- lobby server yang sama tetap kelihatan di daftar pemain Roblox, dan
     -- baru hilang kalau dia pindah world/server.
-    local function blackSet()
+    local function parseSet(text)
         local set = {}
-        for tok in tostring(Guard.Blacklist or ""):gmatch("[^,]+") do
+        for tok in tostring(text or ""):gmatch("[^,]+") do
             tok = tok:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^@", ""):lower()
             if tok ~= "" then set[tok] = true end
         end
         return set
     end
+
+    local function blackSet() return parseSet(Guard.Blacklist) end
+    local function whiteSet() return parseSet(Guard.Whitelist) end
 
     local function isBlack(set, uid, growName, robloxName)
         if not next(set) then return false end
@@ -9681,10 +9686,17 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
 
     local function threatsOf(list)
         local out = {}
+        local anyone = Guard.Who == "Siapa pun yang masuk"
+        local white = anyone and whiteSet() or nil
         for _, p in ipairs(list) do
-            if p.black or p.role or (Guard.Who == "Semua pemain" and not Guard.Allow[p.id]) then
-                out[#out + 1] = p
+            local threat = p.black or p.role
+                or (Guard.Who == "Semua pemain" and not Guard.Allow[p.id])
+            if not threat and anyone
+                and not isBlack(white, p.id, p.name, robloxNameOf(p.id)) then
+                threat = true
+                p.anyone = true
             end
+            if threat then out[#out + 1] = p end
         end
         return out
     end
@@ -9695,7 +9707,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             local ok, u = pcall(RolesModule.isUndercover, p.id)
             under = ok and u == true
         end
-        return p.name .. " (" .. (p.black and "BLACKLIST" or p.role or "Pemain") .. (under and ", undercover" or "") .. ")"
+        return p.name .. " (" .. (p.black and "BLACKLIST" or p.role or (p.anyone and "Asing" or "Pemain")) .. (under and ", undercover" or "") .. ")"
     end
 
     local function names(list, max)
@@ -9747,23 +9759,44 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Auto.releaseInput()
     end
 
-    -- Keluar world = sama seperti tombol "Exit World" game
+    -- Keluar world. v8.2: coba panggilan LeaveWorld dulu (keluar beneran),
+    -- verifikasi data world berubah; menu picker cuma cadangan karena
+    -- tampilan world masih kelihatan di belakangnya dan karakter bisa saja
+    -- masih di dalam world (laporan user 12 Des: bingung sudah di lobby
+    -- atau masih di world, lalu tidak masuk-masuk lagi).
+    -- return: ok, terverifikasiKeluar
     local function leaveWorld()
+        local w = Refs.World
+        local fg0 = w and rawget(w, "fg")
+        local name0 = worldName()
+        local function outNow()
+            if not w then return false end
+            return rawget(w, "fg") ~= fg0 or worldName() ~= name0
+        end
+        if w and type(rawget(w, "call")) == "function" and pcall(w.call, "LeaveWorld") then
+            local t0 = os.clock()
+            while alive() and os.clock() - t0 < 2 do
+                if outNow() then return true, true end
+                task.wait(0.1)
+            end
+        end
         local m = Refs.Menu
         if m and type(rawget(m, "openPicker")) == "function" and pcall(m.openPicker) then
-            return true
+            local t0 = os.clock()
+            while alive() and os.clock() - t0 < 2 do
+                if outNow() then return true, true end
+                task.wait(0.1)
+            end
+            return true, false -- menu terbuka, keluar belum terverifikasi
         end
-        local w = Refs.World
-        if w and type(rawget(w, "call")) == "function" then
-            return (pcall(w.call, "LeaveWorld"))
-        end
-        return false
+        return false, false
     end
 
     -- Masuk world lewat menu game (sama seperti ketik nama world lalu Enter)
     local function enterWorld(name)
         local w = Refs.World
         if not w or name == "" then return false, "nama world tidak diketahui" end
+        local already = worldName() == name
         local oldFg = rawget(w, "fg")
         local m = Refs.Menu
         if m and type(rawget(m, "enter")) == "function" then
@@ -9774,12 +9807,15 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         else
             return false, "fungsi masuk world tidak ketemu"
         end
-        -- berhasil kalau data world sudah diganti yang baru
+        -- berhasil kalau data world sudah diganti yang baru; kalau dari awal
+        -- sudah di world itu (keluar sebelumnya cuma membuka menu), fg memang
+        -- tidak berubah -- itu tetap dihitung berhasil, bukan gagal berulang.
         local t0 = os.clock()
-        while alive() and os.clock() - t0 < 8 do
+        while alive() and os.clock() - t0 < (already and 2 or 8) do
             if rawget(w, "fg") ~= oldFg then return true end
             task.wait(0.25)
         end
+        if already and worldName() == name then return true end
         return false, "world penuh / dikunci / gagal"
     end
 
@@ -9854,31 +9890,41 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     end
 
     local function goAway()
-        if not leaveWorld() then
+        local okLeave, verified = leaveWorld()
+        if not okLeave then
             notify("Penjaga", "Gagal keluar world, aktivitas hanya dijeda", 5)
             Guard.Mode = "pause"
             return
+        end
+        if not verified then
+            notify("Penjaga", "Menu picker terbuka, keluar belum terverifikasi. Cek karakter sudah di lobby atau belum", 6)
         end
         task.wait(0.3)
         Guard.LeftFg = Refs.World and rawget(Refs.World, "fg")
         Guard.BackAt = os.clock() + Guard.BackSec
         Guard.Mode = Guard.AutoBack and "away" or "out"
-        Guard.Status = "Keluar world"
+        Guard.Status = verified and "Keluar world" or "Menu terbuka (keluar belum terverifikasi)"
     end
 
     -- Ada orang baru yang dicari masuk world
     local function trigger(fresh)
-        local black = false
-        for _, p in ipairs(fresh) do if p.black then black = true break end end
+        local black, anyone = false, false
+        for _, p in ipairs(fresh) do
+            if p.black then black = true end
+            if p.anyone then anyone = true end
+        end
         Guard.Detected += #fresh
         if black then
             notify("Penjaga", "BLACKLIST terdeteksi: " .. names(fresh) .. ". Keluar world", 6)
             Hook.send("penjaga", "BLACKLIST terdeteksi di server (world " .. worldName() .. "): " .. names(fresh) .. ". Keluar world")
+        elseif anyone then
+            notify("Penjaga", "Orang asing masuk world: " .. names(fresh) .. ". Keluar world", 6)
+            Hook.send("penjaga", "Orang asing masuk world " .. worldName() .. ": " .. names(fresh) .. ". Keluar world")
         else
             notify("Penjaga", "Masuk world: " .. names(fresh), 6)
             Hook.send("penjaga", "Masuk world " .. worldName() .. ": " .. names(fresh))
         end
-        if not black and not Guard.StopAll and not Guard.Leave then return end -- hanya peringatan
+        if not black and not anyone and not Guard.StopAll and not Guard.Leave then return end -- hanya peringatan
         -- simpan aktivitas (kalau sedang jalan balik, pakai catatan lama)
         if Guard.Mode ~= "back" and (anyRunning() or not Guard.Saved) then
             Guard.Saved = snapshot()
@@ -9888,11 +9934,17 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Guard.CalmAt = nil
         Guard.BlackSeen = black
         Guard.BlackClearAt = nil
-        if black or Guard.Leave then
+        Guard.SafeWaitUntil = (black or anyone) and (os.clock() + Guard.BlackWaitSec) or 0
+        if black or anyone or Guard.Leave then
             goAway()
             if Guard.Mode == "away" then
-                notify("Penjaga", "Keluar world. Masuk lagi dalam " .. Guard.BackSec .. " detik", 5)
-                Hook.send("penjaga", "Keluar world, masuk lagi dalam " .. Guard.BackSec .. " detik")
+                local backMsg = black
+                    and ("Keluar world. Masuk lagi " .. Guard.BlackWaitSec .. " detik sesudah blacklist pergi dari server")
+                    or anyone
+                    and ("Keluar world. Masuk lagi sesudah jeda aman " .. Guard.BlackWaitSec .. " detik")
+                    or ("Keluar world. Masuk lagi dalam " .. Guard.BackSec .. " detik")
+                notify("Penjaga", backMsg, 5)
+                Hook.send("penjaga", backMsg)
             elseif Guard.Mode == "out" then
                 notify("Penjaga", "Keluar world", 4)
             end
@@ -9901,7 +9953,10 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         end
     end
 
-    -- Setelah masuk world lagi: cek dulu, masih ada orangnya atau tidak
+    -- Setelah masuk world lagi: cek dulu, masih ada orangnya atau tidak.
+    -- v8.1.1: blacklist dicek level SERVER juga (lobby/world lain di server
+    -- yang sama), bukan cuma isi world -- masuk manual selagi dia masih di
+    -- server harus tetap langsung keluar lagi.
     local function checkAfterEnter()
         Auto.resetReach()
         pcall(findDropRefs)
@@ -9909,12 +9964,26 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         table.clear(DropFailUntil)
         task.wait(1.5) -- tunggu daftar pemain terisi
         local th = threatsOf(playersHere())
+        local seen = {}
+        for _, p in ipairs(th) do seen[p.id] = true end
+        for _, p in ipairs(serverBlacklist()) do
+            if not seen[p.id] then th[#th + 1] = p end
+        end
         if #th > 0 then
-            for _, p in ipairs(th) do Guard.Alerted[p.id] = true end
+            local black = false
+            for _, p in ipairs(th) do
+                Guard.Alerted[p.id] = true
+                if p.black then black = true end
+            end
+            if black then Guard.BlackSeen, Guard.BlackClearAt = true, nil end
             notify("Penjaga", "Masih ada " .. names(th) .. ". Keluar lagi", 5)
             goAway()
             return
         end
+        -- v8.1.1: bersihkan penanda lama untuk orang yang sudah tidak ada,
+        -- supaya kalau dia masuk server sesudah ini trigger-nya tidak
+        -- tertahan Alerted basi dari episode sebelumnya.
+        table.clear(Guard.Alerted)
         notify("Penjaga", "World aman, lanjut aktivitas", 4)
         Hook.send("penjaga", "World " .. worldName() .. " aman, lanjut aktivitas")
         beginResume()
@@ -9972,9 +10041,9 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
                 Guard.BlackClearAt = now -- dia baru saja hilang dari server
             end
             local safeLeft = Guard.BlackSeen and ((Guard.BlackClearAt + Guard.BlackWaitSec) - now) or 0
-            local left = math.max(Guard.BackAt - now, safeLeft)
+            local left = math.max(Guard.BackAt - now, safeLeft, Guard.SafeWaitUntil - now)
             if left > 0 then
-                Guard.Status = ("Di luar world. Server aman, masuk lagi ke %s dalam %d detik"):format(name, math.ceil(left))
+                Guard.Status = ("Di luar world. Masuk lagi ke %s dalam %d detik (jeda aman)"):format(name, math.ceil(left))
                 return
             end
             Guard.Status = "Masuk lagi ke " .. name .. "..."
@@ -10065,6 +10134,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Auto.stopWalk()
         Guard.Mode, Guard.Saved, Guard.CalmAt, Guard.BackText = "idle", nil, nil, nil
         Guard.BlackSeen, Guard.BlackClearAt = false, nil
+        Guard.SafeWaitUntil = 0
         table.clear(Guard.Alerted)
         table.clear(Guard.Allow)
         if on then
@@ -10115,7 +10185,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     end)
 end)() end
 
-Config.add("Penjaga", Guard, { "On", "Who", "StopAll", "Leave", "AutoBack", "BackSec", "CalmSec", "Blacklist", "BlackWaitSec" }, { On = true })
+Config.add("Penjaga", Guard, { "On", "Who", "StopAll", "Leave", "AutoBack", "BackSec", "CalmSec", "Blacklist", "BlackWaitSec", "Whitelist" }, { On = true })
 
 -- ===== TAB: PENJAGA =====
 do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
@@ -10143,8 +10213,8 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     safe(function()
         gCtl:Dropdown({
             Title = "Yang dideteksi",
-            Desc = "Semua pemain: yang sudah ada saat dinyalakan diabaikan",
-            Values = { "Staff (Mod/Dev)", "Semua pemain" },
+            Desc = "Siapa pun yang masuk: orang asing masuk world = langsung keluar (kecuali whitelist)",
+            Values = { "Staff (Mod/Dev)", "Semua pemain", "Siapa pun yang masuk" },
             Value = Guard.Who,
             Callback = function(opt) Guard.Who = opt end,
         })
@@ -10210,6 +10280,19 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Min = 0, Max = 600, Step = 10, Default = Guard.BlackWaitSec,
         Callback = function(v) Guard.BlackWaitSec = math.floor(v) end,
     })
+
+    safe(function()
+        gBlack:Input({
+            Title = "Whitelist (pengecualian)",
+            Desc = "Mode Siapa pun yang masuk: nama ini boleh masuk world. Blacklist tetap menang",
+            Value = Guard.Whitelist,
+            Placeholder = "CS_indominus",
+            Callback = function(text)
+                Guard.Whitelist = tostring(text or "")
+                table.clear(Guard.Alerted)
+            end,
+        })
+    end)
 
     safe(function()
         gMore:Button({
