@@ -253,6 +253,7 @@ local Guard = {
     AutoBack = true,           -- lanjut lagi setelah aman
     BackSec = 60,              -- (keluar world) tunggu sebelum masuk lagi
     CalmSec = 5,               -- (diam) tunggu sepi dulu sebelum lanjut
+    Blacklist = "Sameyox, SAMSS, 11954620153, CS_indominus", -- username Roblox / nama Growlock / UserId, pisah koma
     Mode = "idle",             -- idle | pause | away | out | back
     Allow = {},                -- pemain biasa yang sudah ada saat Penjaga dinyalakan (diabaikan)
     Alerted = {},              -- sudah diberi peringatan
@@ -9009,7 +9010,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v7.4 | Tester",
+    Author = "v8.0 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9611,17 +9612,64 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         return type(n) == "string" and n or ""
     end
 
-    -- Pemain lain di world ini: { id, name, role }
+    -- v8.0: blacklist pemain (permintaan user) -- cocokkan username Roblox,
+    -- nama Growlock, atau UserId. Deteksi level server: pemain yang lagi di
+    -- lobby server yang sama tetap kelihatan di daftar pemain Roblox, dan
+    -- baru hilang kalau dia pindah world/server.
+    local function blackSet()
+        local set = {}
+        for tok in tostring(Guard.Blacklist or ""):gmatch("[^,]+") do
+            tok = tok:gsub("^%s+", ""):gsub("%s+$", ""):gsub("^@", ""):lower()
+            if tok ~= "" then set[tok] = true end
+        end
+        return set
+    end
+
+    local function isBlack(set, uid, growName, robloxName)
+        if not next(set) then return false end
+        if uid and set[tostring(uid)] then return true end
+        if growName and set[tostring(growName):lower()] then return true end
+        if robloxName and set[tostring(robloxName):lower()] then return true end
+        return false
+    end
+
+    -- username Roblox per UserId (cache hanya hasil positif)
+    local userNameCache = {}
+    local function robloxNameOf(uid)
+        if userNameCache[uid] then return userNameCache[uid] end
+        local plr = Players:GetPlayerByUserId(uid)
+        local n = plr and plr.Name or nil
+        if n then userNameCache[uid] = n end
+        return n
+    end
+
+    -- Pemain blacklist yang ada di server ini (world mana pun / lobby)
+    local function serverBlacklist()
+        local set = blackSet()
+        local out = {}
+        if not next(set) then return out end
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and isBlack(set, plr.UserId, nil, plr.Name) then
+                out[#out + 1] = { id = plr.UserId, name = plr.DisplayName or plr.Name, black = true, server = true }
+            end
+        end
+        return out
+    end
+
+    -- Pemain lain di world ini: { id, name, role, black }
     local function playersHere()
         local out = {}
         local o = Refs.Others
         if not o or type(rawget(o, "list")) ~= "function" then return out end
         local ok, list = pcall(o.list)
         if not ok or type(list) ~= "table" then return out end
+        local set = blackSet()
         for _, e in ipairs(list) do
             local uid = type(e) == "table" and tonumber(e[1] or e.userId)
             if uid and uid ~= LocalPlayer.UserId then
-                out[#out + 1] = { id = uid, name = strip(e[2] or e.name or uid), role = roleOf(uid) }
+                local nm = strip(e[2] or e.name or uid)
+                out[#out + 1] = { id = uid, name = nm, role = roleOf(uid),
+                    black = isBlack(set, uid, nm, robloxNameOf(uid)) }
             end
         end
         return out
@@ -9631,7 +9679,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     local function threatsOf(list)
         local out = {}
         for _, p in ipairs(list) do
-            if p.role or (Guard.Who == "Semua pemain" and not Guard.Allow[p.id]) then
+            if p.black or p.role or (Guard.Who == "Semua pemain" and not Guard.Allow[p.id]) then
                 out[#out + 1] = p
             end
         end
@@ -9644,7 +9692,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             local ok, u = pcall(RolesModule.isUndercover, p.id)
             under = ok and u == true
         end
-        return p.name .. " (" .. (p.role or "Pemain") .. (under and ", undercover" or "") .. ")"
+        return p.name .. " (" .. (p.black and "BLACKLIST" or p.role or "Pemain") .. (under and ", undercover" or "") .. ")"
     end
 
     local function names(list, max)
@@ -9817,10 +9865,17 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
 
     -- Ada orang baru yang dicari masuk world
     local function trigger(fresh)
+        local black = false
+        for _, p in ipairs(fresh) do if p.black then black = true break end end
         Guard.Detected += #fresh
-        notify("Penjaga", "Masuk world: " .. names(fresh), 6)
-        Hook.send("penjaga", "Masuk world " .. worldName() .. ": " .. names(fresh))
-        if not Guard.StopAll and not Guard.Leave then return end -- hanya peringatan
+        if black then
+            notify("Penjaga", "BLACKLIST terdeteksi: " .. names(fresh) .. ". Keluar world", 6)
+            Hook.send("penjaga", "BLACKLIST terdeteksi di server (world " .. worldName() .. "): " .. names(fresh) .. ". Keluar world")
+        else
+            notify("Penjaga", "Masuk world: " .. names(fresh), 6)
+            Hook.send("penjaga", "Masuk world " .. worldName() .. ": " .. names(fresh))
+        end
+        if not black and not Guard.StopAll and not Guard.Leave then return end -- hanya peringatan
         -- simpan aktivitas (kalau sedang jalan balik, pakai catatan lama)
         if Guard.Mode ~= "back" and (anyRunning() or not Guard.Saved) then
             Guard.Saved = snapshot()
@@ -9828,7 +9883,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Guard.Token += 1
         stopAll()
         Guard.CalmAt = nil
-        if Guard.Leave then
+        if black or Guard.Leave then
             goAway()
             if Guard.Mode == "away" then
                 notify("Penjaga", "Keluar world. Masuk lagi dalam " .. Guard.BackSec .. " detik", 5)
@@ -9901,6 +9956,11 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
                 Guard.Status = "Sudah keluar world (lanjut otomatis mati)"
                 return
             end
+            local srvBlack = serverBlacklist()
+            if #srvBlack > 0 then
+                Guard.Status = "Di luar world. " .. names(srvBlack) .. " masih di server, nunggu pergi"
+                return
+            end
             local left = Guard.BackAt - now
             if left > 0 then
                 Guard.Status = ("Di luar world. Masuk lagi ke %s dalam %d detik"):format(name, math.ceil(left))
@@ -9921,10 +9981,17 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         -- ===== di dalam world =====
         local present = {}
         for _, p in ipairs(here) do present[p.id] = true end
+        local srvBlack = serverBlacklist()
+        for _, p in ipairs(srvBlack) do present[p.id] = true end
         for id in pairs(Guard.Alerted) do
             if not present[id] then Guard.Alerted[id] = nil end -- sudah pergi
         end
         local threats = threatsOf(here)
+        local seenThreat = {}
+        for _, p in ipairs(threats) do seenThreat[p.id] = true end
+        for _, p in ipairs(srvBlack) do
+            if not seenThreat[p.id] then threats[#threats + 1] = p end
+        end
         local fresh = {}
         for _, p in ipairs(threats) do
             if not Guard.Alerted[p.id] then
@@ -9991,7 +10058,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         if on then
             -- pemain biasa yang sudah ada sekarang diabaikan (teman / akun sendiri)
             for _, p in ipairs(playersHere()) do
-                if not p.role then Guard.Allow[p.id] = true end
+                if not p.role and not p.black then Guard.Allow[p.id] = true end
             end
         end
     end
@@ -10017,7 +10084,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     function Guard.allowNow()
         local n = 0
         for _, p in ipairs(playersHere()) do
-            if not p.role then
+            if not p.role and not p.black then
                 Guard.Allow[p.id] = true
                 n += 1
             end
@@ -10036,7 +10103,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
     end)
 end)() end
 
-Config.add("Penjaga", Guard, { "On", "Who", "StopAll", "Leave", "AutoBack", "BackSec", "CalmSec" }, { On = true })
+Config.add("Penjaga", Guard, { "On", "Who", "StopAll", "Leave", "AutoBack", "BackSec", "CalmSec", "Blacklist" }, { On = true })
 
 -- ===== TAB: PENJAGA =====
 do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
@@ -10048,6 +10115,7 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
 
     local gCtl = box(GuardTab, "Kontrol", true)
     local gAct = box(GuardTab, "Aksi saat terdeteksi", true)
+    local gBlack = box(GuardTab, "Blacklist", true)
     local gTime = box(GuardTab, "Waktu", false)
     local gMore = box(GuardTab, "Lainnya", false)
 
@@ -10110,6 +10178,19 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Min = 2, Max = 60, Step = 1, Default = Guard.CalmSec,
         Callback = function(v) Guard.CalmSec = math.floor(v) end,
     })
+
+    safe(function()
+        gBlack:Input({
+            Title = "Blacklist pemain",
+            Desc = "Username Roblox / nama Growlock / UserId, pisah koma. Terdeteksi di server = langsung keluar world",
+            Value = Guard.Blacklist,
+            Placeholder = "Sameyox, SAMSS, 11954620153",
+            Callback = function(text)
+                Guard.Blacklist = tostring(text or "")
+                table.clear(Guard.Alerted)
+            end,
+        })
+    end)
 
     safe(function()
         gMore:Button({
