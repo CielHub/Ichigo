@@ -9016,7 +9016,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.2.6 | Tester",
+    Author = "v8.2.7 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -10053,6 +10053,58 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             add("callbacks.leave -> ok=" .. tostring(ok) .. (ok and "" or (" err=" .. tostring(err))))
             task.wait(1.5)
             snap("sesudah callbacks.leave")
+        end
+        -- catat semua teks GUI: deteksi picker buta padahal layar picker
+        -- tampil (laporan user 12 Des, PlaceVersion 602), jadi tulisan
+        -- aslinya harus kelihatan di laporan ini
+        do
+            local roots = {}
+            local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+            if pg then roots[#roots + 1] = { "PlayerGui", pg } end
+            local okH, hui = pcall(function() return gethui and gethui() end)
+            if okH and hui then roots[#roots + 1] = { "gethui", hui } end
+            local okC, cg = pcall(function() return game:GetService("CoreGui") end)
+            if okC and cg and cg ~= hui then roots[#roots + 1] = { "CoreGui", cg } end
+            for _, r in ipairs(roots) do
+                local names = {}
+                for _, ch in ipairs(r[2]:GetChildren()) do
+                    if ch:IsA("ScreenGui") then
+                        names[#names + 1] = ch.Name .. "(Enabled=" .. tostring(ch.Enabled) .. ")"
+                    end
+                end
+                add("ScreenGui di " .. r[1] .. " (" .. #names .. "): " .. table.concat(names, ", "))
+            end
+            local seen, count = {}, 0
+            for _, r in ipairs(roots) do
+                for _, sg in ipairs(r[2]:GetChildren()) do
+                    if sg:IsA("ScreenGui") and not sg.Name:match("^Amba") then
+                        local skip = false
+                        for _, d in ipairs(sg:GetDescendants()) do
+                            if (d:IsA("TextLabel") or d:IsA("TextButton"))
+                                and d.Text:find("AmbaHub", 1, true) then
+                                skip = true break
+                            end
+                        end
+                        if not skip then
+                            for _, d in ipairs(sg:GetDescendants()) do
+                                if (d:IsA("TextLabel") or d:IsA("TextButton")
+                                    or d:IsA("TextBox")) and d.Text ~= "" then
+                                    local key = r[1] .. "|" .. sg.Name .. "|" .. d.ClassName
+                                        .. "|" .. d.Text
+                                    if not seen[key] and count < 200 then
+                                        seen[key] = true
+                                        count += 1
+                                        add(("teks [%s/%s] %s %q visible=%s"):format(
+                                            r[1], sg.Name, d.ClassName,
+                                            d.Text:sub(1, 60), tostring(d.Visible)))
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            add("total teks unik tercatat: " .. count)
         end
         local pt = pickerTable()
         if pt then
