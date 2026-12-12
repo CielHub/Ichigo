@@ -9015,7 +9015,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.2 | Tester",
+    Author = "v8.2.1 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9759,37 +9759,80 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         Auto.releaseInput()
     end
 
-    -- Keluar world. v8.2: coba panggilan LeaveWorld dulu (keluar beneran),
-    -- verifikasi data world berubah; menu picker cuma cadangan karena
-    -- tampilan world masih kelihatan di belakangnya dan karakter bisa saja
-    -- masih di dalam world (laporan user 12 Des: bingung sudah di lobby
-    -- atau masih di world, lalu tidak masuk-masuk lagi).
-    -- return: ok, terverifikasiKeluar
+    -- Keluar world. Urutan dari bukti tes user 12 Des:
+    --  - menu picker dulu (v8.0 terbukti keluar-masuk; tampilan pindah ke menu)
+    --  - LeaveWorld cadangan: karakter memang keluar, tapi tampilan client
+    --    tidak ikut pindah (masih menampilkan world lama) dan sesudahnya
+    --    openPicker error -- jadi jangan LeaveWorld duluan.
+    -- Verifikasi keluar: data world berubah ATAU terdeteksi di lobby.
+    -- return: ok (salah satu cara berhasil dijalankan), terverifikasiKeluar
     local function leaveWorld()
         local w = Refs.World
         local fg0 = w and rawget(w, "fg")
         local name0 = worldName()
         local function outNow()
+            if Guard.inLobby then
+                local okL, inL = pcall(Guard.inLobby)
+                if okL and inL then return true end
+            end
             if not w then return false end
             return rawget(w, "fg") ~= fg0 or worldName() ~= name0
         end
-        if w and type(rawget(w, "call")) == "function" and pcall(w.call, "LeaveWorld") then
+        local function waitOut()
             local t0 = os.clock()
             while alive() and os.clock() - t0 < 2 do
-                if outNow() then return true, true end
+                if outNow() then return true end
                 task.wait(0.1)
             end
+            return outNow()
         end
+        local ran = false
         local m = Refs.Menu
         if m and type(rawget(m, "openPicker")) == "function" and pcall(m.openPicker) then
-            local t0 = os.clock()
-            while alive() and os.clock() - t0 < 2 do
-                if outNow() then return true, true end
-                task.wait(0.1)
-            end
-            return true, false -- menu terbuka, keluar belum terverifikasi
+            ran = true
+            if waitOut() then return true, true end
         end
-        return false, false
+        if w and type(rawget(w, "call")) == "function" and pcall(w.call, "LeaveWorld") then
+            ran = true
+            if waitOut() then return true, true end
+        end
+        return ran, false
+    end
+
+    -- Diagnosa Keluar World: catat sinyal sebelum/sesudah tiap cara keluar,
+    -- laporan disalin ke clipboard (karakter keluar world beneran).
+    function Guard.diagnoseLeave()
+        local L = {}
+        local function add(x) L[#L + 1] = tostring(x) end
+        local function snap(tag)
+            local fg = Refs.World and rawget(Refs.World, "fg")
+            local okL, inL = pcall(function() return Guard.inLobby and Guard.inLobby() end)
+            add(("[%s] world='%s' fg=%s pemainDiWorld=%d inLobby=%s"):format(
+                tag, worldName(), typeof(fg), #playersHere(), tostring(okL and inL)))
+        end
+        add("== Diagnosa Keluar World | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
+        add("Menu.openPicker: " .. tostring(Refs.Menu and type(rawget(Refs.Menu, "openPicker")) == "function")
+            .. " | World.call: " .. tostring(Refs.World and type(rawget(Refs.World, "call")) == "function"))
+        snap("awal")
+        local m = Refs.Menu
+        if m and type(rawget(m, "openPicker")) == "function" then
+            local ok, err = pcall(m.openPicker)
+            add("openPicker -> ok=" .. tostring(ok) .. (ok and "" or (" err=" .. tostring(err))))
+            task.wait(1.5)
+            snap("sesudah picker")
+        end
+        local w = Refs.World
+        if w and type(rawget(w, "call")) == "function" then
+            local ok, err = pcall(w.call, "LeaveWorld")
+            add("World.call LeaveWorld -> ok=" .. tostring(ok) .. (ok and "" or (" err=" .. tostring(err))))
+            task.wait(1.5)
+            snap("sesudah LeaveWorld")
+        end
+        local text = table.concat(L, "\n")
+        print(text)
+        local okc = false
+        if setclipboard then okc = pcall(setclipboard, text) end
+        notify("Diagnosa Keluar", okc and "Laporan disalin ke clipboard" or "setclipboard tidak ada, lihat console", 5)
     end
 
     -- Masuk world lewat menu game (sama seperti ketik nama world lalu Enter)
@@ -10312,6 +10355,14 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
                 Guard.set(Guard.On)
                 notify("Penjaga", "Dibatalkan", 3)
             end,
+        })
+    end)
+
+    safe(function()
+        gMore:Button({
+            Title = "Diagnosa Keluar World",
+            Desc = "Karakter akan keluar world beneran. Laporan sinyal disalin ke clipboard",
+            Callback = function() task.spawn(Guard.diagnoseLeave) end,
         })
     end)
 end)() end
@@ -12421,6 +12472,9 @@ do (function()
         local okP, ps = pcall(playerState)
         return (not (okV and view)) and (not (okP and ps))
     end
+
+    -- dipakai Penjaga untuk verifikasi karakter benar-benar sudah di lobby
+    Guard.inLobby = function() return Rejoin.inLobby() end
 
     -- Cadangan kalau jalur game tidak jalan: isi kolom nama world di layar menu lalu tekan
     -- "Enter World" (kolom nama = yang sekontainer dengan tombolnya).
