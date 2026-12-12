@@ -9016,7 +9016,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.2.5 | Tester",
+    Author = "v8.2.6 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9778,7 +9778,8 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         if not pg then return false end
         for _, d in ipairs(pg:GetDescendants()) do
             if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible
-                and (d.Text == "Enter World" or d.Text == "Active Worlds:") then
+                and (d.Text == "Enter World" or d.Text == "Active Worlds:"
+                    or d.Text == "Recently Visited Worlds:" or d.Text == "World Name:") then
                 Guard.PickerGui = d
                 return true
             end
@@ -9793,15 +9794,24 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
         if not pg then return nil end
         for _, d in ipairs(pg:GetDescendants()) do
-            if d:IsA("TextButton") and d.Visible and d.Text == "Back" then
-                return d
+            if (d:IsA("TextButton") or d:IsA("TextLabel")) and d.Visible then
+                local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", "")):lower()
+                if t == "back" then
+                    local btn = d
+                    while btn and not btn:IsA("GuiButton") and btn.Parent
+                        and not btn.Parent:IsA("PlayerGui") do
+                        btn = btn.Parent
+                    end
+                    if btn and btn:IsA("GuiButton") then return btn end
+                    return d
+                end
             end
         end
         return nil
     end
 
     local function fireButton(btn)
-        if not getconnections then return false end
+        if not getconnections or not btn:IsA("GuiButton") then return false end
         local fired = false
         for _, sig in ipairs({ btn.MouseButton1Down, btn.MouseButton1Up,
             btn.MouseButton1Click, btn.Activated }) do
@@ -9813,6 +9823,43 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             end
         end
         return fired
+    end
+
+    -- klik beneran di tengah tombol pakai input virtual (kayak jari)
+    local function clickButton(btn, withInset)
+        local okV, vim = pcall(function() return game:GetService("VirtualInputManager") end)
+        if not okV or not vim then return false end
+        local pos = btn.AbsolutePosition + btn.AbsoluteSize / 2
+        local y = pos.Y
+        if withInset then
+            local okI, inset = pcall(function()
+                return game:GetService("GuiService"):GetGuiInset()
+            end)
+            if okI and inset then y += inset.Y end
+        end
+        local ok1 = pcall(function() vim:SendMouseButtonEvent(pos.X, y, 0, true, game, 1) end)
+        task.wait(0.08)
+        local ok2 = pcall(function() vim:SendMouseButtonEvent(pos.X, y, 0, false, game, 1) end)
+        return ok1 and ok2
+    end
+
+    -- pencet Back dua lapis: picu sinyal, lalu klik virtual; berhenti
+    -- begitu layar picker hilang. return: berhasilMasuk
+    local function pressBack()
+        local back = findBackButton()
+        if not back then return false end
+        local function gone()
+            local t0 = os.clock()
+            while alive() and os.clock() - t0 < 1.5 do
+                if not pickerShown() then return true end
+                task.wait(0.15)
+            end
+            return not pickerShown()
+        end
+        if fireButton(back) and gone() then return true end
+        if clickButton(back, false) and gone() then return true end
+        if clickButton(back, true) and gone() then return true end
+        return not pickerShown()
     end
 
     -- Tabel menu saudara yang masih punya openPicker (munculnya kadang-kadang,
@@ -10022,11 +10069,23 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             snap("sesudah LeaveWorld")
         end
         local back = findBackButton()
-        add("tombol Back ketemu: " .. tostring(back ~= nil))
+        add("tombol Back ketemu: " .. tostring(back ~= nil)
+            .. (back and (" [" .. back.ClassName .. "] pos=" .. tostring(back.AbsolutePosition)
+                .. " size=" .. tostring(back.AbsoluteSize)) or ""))
         if back then
-            add("fire Back -> " .. tostring(fireButton(back)))
-            task.wait(2)
-            snap("sesudah Back")
+            add("fire sinyal Back -> " .. tostring(fireButton(back)))
+            task.wait(1.5)
+            snap("sesudah fire Back")
+            if pickerShown() then
+                add("klik virtual Back -> " .. tostring(clickButton(back, false)))
+                task.wait(1.5)
+                snap("sesudah klik virtual")
+            end
+            if pickerShown() then
+                add("klik virtual Back+inset -> " .. tostring(clickButton(back, true)))
+                task.wait(1.5)
+                snap("sesudah klik virtual+inset")
+            end
         end
         local text = table.concat(L, "\n")
         print(text)
@@ -10051,15 +10110,8 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         end
         local tried = false
         if wasPicker then
-            local back = findBackButton()
-            if back and fireButton(back) then
-                tried = true
-                local t0 = os.clock()
-                while alive() and os.clock() - t0 < 3 do
-                    if inNow() then return true end
-                    task.wait(0.25)
-                end
-            end
+            tried = true
+            if pressBack() then return true end
         end
         local cb = Refs.Menu and rawget(Refs.Menu, "callbacks")
         if type(cb) == "table" and type(rawget(cb, "enter")) == "function" then
