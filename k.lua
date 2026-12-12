@@ -9015,7 +9015,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.2.2 | Tester",
+    Author = "v8.2.3 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9828,6 +9828,63 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         add("== Diagnosa Keluar World | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
         dumpKeys("Menu keys", Refs.Menu, false)
         dumpKeys("World fn", Refs.World, true)
+        -- fungsi world yang namanya berbau keluar/lobby (semua, tidak kepotong)
+        if type(Refs.World) == "table" then
+            local hits = {}
+            for k, v in pairs(Refs.World) do
+                local low = tostring(k):lower()
+                if type(v) == "function" and (low:find("leave", 1, true) or low:find("exit", 1, true)
+                    or low:find("lobby", 1, true) or low:find("picker", 1, true)
+                    or low:find("menu", 1, true) or low:find("hub", 1, true)
+                    or low:find("home", 1, true) or low:find("quit", 1, true)
+                    or low:find("close", 1, true) or low:find("open", 1, true)) then
+                    hits[#hits + 1] = tostring(k)
+                end
+            end
+            table.sort(hits)
+            add("World fn berbau keluar (" .. #hits .. "): " .. table.concat(hits, ", "))
+        end
+        if type(Refs.Menu) == "table" then
+            dumpKeys("Menu.ui keys", rawget(Refs.Menu, "ui"), false)
+            dumpKeys("Menu.callbacks keys", rawget(Refs.Menu, "callbacks"), false)
+        end
+        -- event jaringan berbau keluar/world
+        if NetOk and type(Net) == "table" and type(Net.EVENTS) == "table" then
+            local ev = {}
+            for k in pairs(Net.EVENTS) do
+                local low = tostring(k):lower()
+                if low:find("leave", 1, true) or low:find("exit", 1, true)
+                    or low:find("lobby", 1, true) or low:find("world", 1, true) then
+                    ev[#ev + 1] = tostring(k)
+                end
+            end
+            table.sort(ev)
+            add("Net.EVENTS berbau world (" .. #ev .. "): " .. table.concat(ev, ", "))
+        end
+        -- berburu fungsi yang menyebut LeaveWorld/ExitWorld (handler Exit game)
+        if getgc and getconsts then
+            local found = {}
+            for _, v in ipairs(getgc(true)) do
+                if type(v) == "function" and (not islclosure or islclosure(v)) then
+                    local ok, consts = pcall(getconsts, v)
+                    if ok and type(consts) == "table" then
+                        for _, c in pairs(consts) do
+                            if c == "LeaveWorld" or c == "ExitWorld" then
+                                local nm, sr = "?", "?"
+                                pcall(function() nm = debug.info(v, "n") end)
+                                pcall(function() sr = debug.info(v, "s") end)
+                                found[#found + 1] = tostring(c) .. " <- " .. tostring(nm)
+                                    .. " @ " .. tostring(sr)
+                                break
+                            end
+                        end
+                    end
+                end
+                if #found >= 20 then break end
+            end
+            add("-- fungsi penyebut LeaveWorld/ExitWorld (" .. #found .. ") --")
+            for _, f in ipairs(found) do add(f) end
+        end
         -- ada tabel lain yang masih punya openPicker?
         if getgc then
             local nPick, nBoth = 0, 0
