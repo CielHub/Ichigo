@@ -9015,7 +9015,7 @@ end)() end
 local Window = I18N.wrap(WindUI:CreateWindow({
     Title = "AmbaHub",
     Icon = "sprout",
-    Author = "v8.2.1 | Tester",
+    Author = "v8.2.2 | Tester",
     Folder = "KzoyzOpus",
     Size = UDim2.fromOffset(640, 380),
     Theme = "Dark",
@@ -9799,8 +9799,9 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
         return ran, false
     end
 
-    -- Diagnosa Keluar World: catat sinyal sebelum/sesudah tiap cara keluar,
-    -- laporan disalin ke clipboard (karakter keluar world beneran).
+    -- Diagnosa Keluar World: catat sinyal sebelum/sesudah tiap cara keluar
+    -- + daftar fungsi menu/world (openPicker hilang di game v601, laporan
+    -- user 12 Des), laporan disalin ke clipboard. Karakter keluar beneran.
     function Guard.diagnoseLeave()
         local L = {}
         local function add(x) L[#L + 1] = tostring(x) end
@@ -9810,9 +9811,52 @@ do (function() -- fungsi sendiri: variabel di dalam tidak ikut batas 200 local
             add(("[%s] world='%s' fg=%s pemainDiWorld=%d inLobby=%s"):format(
                 tag, worldName(), typeof(fg), #playersHere(), tostring(okL and inL)))
         end
+        local function dumpKeys(tag, t, onlyFn)
+            if type(t) ~= "table" then
+                add(tag .. ": bukan tabel (" .. type(t) .. ")")
+                return
+            end
+            local keys = {}
+            for k, v in pairs(t) do
+                if not onlyFn or type(v) == "function" then
+                    keys[#keys + 1] = tostring(k) .. ":" .. type(v)
+                end
+            end
+            table.sort(keys)
+            add(tag .. " (" .. #keys .. "): " .. table.concat(keys, ", ", 1, math.min(#keys, 60)))
+        end
         add("== Diagnosa Keluar World | PlaceVersion " .. tostring(game.PlaceVersion) .. " ==")
-        add("Menu.openPicker: " .. tostring(Refs.Menu and type(rawget(Refs.Menu, "openPicker")) == "function")
-            .. " | World.call: " .. tostring(Refs.World and type(rawget(Refs.World, "call")) == "function"))
+        dumpKeys("Menu keys", Refs.Menu, false)
+        dumpKeys("World fn", Refs.World, true)
+        -- ada tabel lain yang masih punya openPicker?
+        if getgc then
+            local nPick, nBoth = 0, 0
+            for _, v in ipairs(getgc(true)) do
+                if type(v) == "table" and type(rawget(v, "openPicker")) == "function" then
+                    nPick += 1
+                    if type(rawget(v, "openBackpack")) == "function" then nBoth += 1 end
+                end
+            end
+            add("tabel ber-openPicker di memori: " .. nPick .. " (juga openBackpack: " .. nBoth .. ")")
+        end
+        -- tombol/teks exit-leave-lobby di layar
+        local pg = LocalPlayer:FindFirstChildOfClass("PlayerGui")
+        local hits = {}
+        if pg then
+            for _, d in ipairs(pg:GetDescendants()) do
+                if (d:IsA("TextLabel") or d:IsA("TextButton")) and #hits < 10 then
+                    local t = (d.Text:gsub("^%s+", ""):gsub("%s+$", ""))
+                    local low = t:lower()
+                    if string.find(low, "exit", 1, true) or string.find(low, "leave", 1, true)
+                        or string.find(low, "lobby", 1, true) then
+                        hits[#hits + 1] = d:GetFullName() .. " [" .. d.ClassName .. "] '" .. t
+                            .. "' visible=" .. tostring(d.Visible)
+                    end
+                end
+            end
+        end
+        add("-- teks exit/leave/lobby di layar --")
+        for _, h in ipairs(hits) do add(h) end
         snap("awal")
         local m = Refs.Menu
         if m and type(rawget(m, "openPicker")) == "function" then
